@@ -1,0 +1,37 @@
+[Unit]
+Description=SafeW group reader and EasiCoin USDT perpetual executor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/safew-easi
+User=safew-easi
+Group=safew-easi
+StateDirectory=safew-easi
+StateDirectoryMode=0700
+UMask=0077
+# Set SAFEW_GROUP_A and SAFEW_GROUP_B in this host-only file.
+# Each value must be a unique channel:<id> or chat:<id>.
+EnvironmentFile=-/etc/safew-easi/groups.env
+ExecStart=/opt/safew-easi/.venv/bin/python -B -m safex_reader.server
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=40
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

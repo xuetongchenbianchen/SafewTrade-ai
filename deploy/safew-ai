@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -I
+"""SSH utility to inspect the AI mode or privately replace the gateway key."""
+import datetime
+import getpass
+import http.client
+import json
+from pathlib import Path
+import sys
+
+
+def api(endpoint,payload=None):
+    token=Path('/var/lib/safew-easi/panel-token').read_text().strip()
+    conn=http.client.HTTPConnection('127.0.0.1',18746,timeout=40)
+    try:
+        conn.request("GET" if payload is None else "POST",endpoint,
+                     body=json.dumps(payload).encode() if payload is not None else None,
+                     headers={'Content-Type':'application/json','Authorization':'Bearer '+token})
+        resp=conn.getresponse()
+        obj=json.loads(resp.read())
+        if resp.status!=200:
+            sys.exit(obj.get('error','请求失败'))
+        return obj
+    finally:
+        conn.close()
+
+
+def main():
+    args=sys.argv[1:]
+    if args==["rotate"]:
+        if not sys.stdin.isatty():
+            sys.exit("请使用 ssh -t 登录，并在终端输入新密钥")
+        if input("确认将交易候选文本发往 CloudUV 并启用 AI？输入 YES 继续。")!="YES":
+            sys.exit("未修改")
+        key=getpass.getpass("CloudUV Key（输入不回显） ").strip()
+        if not key:
+            sys.exit('未输入新密钥')
+        print(api('/ai-config',dict(key=key,consent=True))['result'])
+    elif args==['sample']:
+        sample="ETH 2000 市价多 止盈2040 止损1980 建议 市价仓位0.5% 杠杆 200x @所有人 策略一"
+        print('仅演练合成样本，不发交易请求')
+        print(api('/ai-preview',dict(text=sample))['result'])
+    elif args==['stop']:
+        print(api('/stop',{})['result'])
+    elif args:
+        sys.exit('可用参数为 sample、rotate 或 stop。无参数时读取状态。')
+    data=api('/status')
+    a=data['ai']
+    print('SafeW',data['source']['message'])
+    print('模型',a['model'],'·',a['base_url'])
+    print('AI', '待配置' if not a['configured'] else '运行中' if a['enabled'] and a['running'] else '未运行')
+    print('A 群实盘','已开启' if data['engine']['armed'] else '关闭')
+    print('B 群实盘','已开启' if data.get('swing',{}).get('armed') else '关闭')
+    for g in data["source"].get("groups",[]):
+        print(g['title'],'采集中' if g['connected'] else '未连接')
+    for r in data['engine'].get('runs',[]):
+        scope="A 群" if r["peer"]==data["source"]["peer"] else "B 群"
+        detail=r["detail"].removeprefix("自动交易已暂停，请立即核对交易所仓位、挂单和保护 · ")
+        print(scope,"单笔测试" if r.get("manual") else "策略",r["body"]["symbol"],
+              "#"+str(r["event"]["message_id"]),r["state"],"该笔已停管，不再轮询" if r.get("review") else "",detail)
+    e=data['engine']
+    if e.get('problem'):
+        print('账户告警',e['problem'])
+    for peer,alert in e.get("group_problems",{}).items():
+        if alert:
+            print('A 群告警' if peer==data['source']['peer'] else 'B 群告警',alert)
+    def cap_label(value):
+        return "不限" if value=="unlimited" else value
+    if e["armed"]:
+        print('A 群并发上限',cap_label(e["rules"]["max_strategies"]))
+    config=data.get('swing',{}).get('config')
+    if config:
+        print('B 群并发上限',cap_label(config['max_group']),'· 每合约',cap_label(config['max_symbol']),
+              '· 账户总策略数',cap_label(config['max_total']))
+    if e.get('resume_pending'):
+        print('等待自动恢复',e['resume_note'])
+    elif e.get('auto_resume'):
+        print('重启自动恢复已启用。运行 safew-ai stop 可停止跟单并撤销恢复授权。')
+        if e.get('restored_at'):
+            stamp=datetime.datetime.fromtimestamp(e['restored_at'],datetime.timezone(datetime.timedelta(hours=8)))
+            print('本次自动恢复时间（北京）',stamp.strftime('%Y-%m-%d %H:%M:%S'))
+    elif 'auto_resume' in e:
+        print('A 群重启自动恢复已关闭')
+    if data.get("swing",{}).get('pending'):
+        print("B 群等待自动恢复",data["swing"].get("resume_note",""))
+    elif data.get("swing",{}).get('armed'):
+        print("B 群重启恢复已授权，仍须通过启动核验")
+    rules=data['engine'].get('signal_rules')
+    if rules:
+        sizing='原文仓位比例' if rules['percent'] is None else '每笔上限 '+rules['percent']+'%'
+        if 'loss_usdt' in rules:
+            sizing='单笔止损预算上限 '+rules['loss_usdt']+' USDT，仅开首仓'
+        print('A 群服务器规则',','.join(rules['symbols']),'· 最高',rules['leverage'],'倍 ·',sizing)
+        if a['enabled'] and a['running'] and a['configured'] and not e['armed'] and not e.get('resume_pending'):
+            print('A 群实盘关闭，符合条件时仅试算')
+    active=data['engine'].get('rules')
+    if active and 'loss_usdt' in active:
+        print('当前单笔止损预算',active['loss_usdt'],'USDT，仅开首仓，不含手续费和滑点')
+    if a.get('automatic') and a['enabled'] and data['engine']['armed']:
+        print("AI 自动实盘已开启，校验通过的新信号会自动执行")
+        if data['engine'].get('entry_defaults'):
+            lev = data['engine']['entry_defaults']['leverage']
+            print(f"A 群按分仓＋全仓 {lev} 倍估算。新单独立核对可用资金和合约实时敞口，成交后按分仓管理。")
+    for peer,g in a.get("groups",{}).items():
+        print("A 群" if peer==data["source"]["peer"] else "B 群","模型线程", "正常" if g["running"] else "已停止","等待",g["queued"],"条")
+    for row in e.get("steps",[])[:5]:
+        stamp=datetime.datetime.fromtimestamp(row["ts_ms"]/1000,datetime.timezone(datetime.timedelta(hours=8)))
+        print(stamp.strftime("%m-%d %H:%M:%S"),"A 群" if row["peer"]==data["source"]["peer"] else "B 群",
+              "#"+str(row["mid"]),row["state"],row["detail"],"成交",row["filled"],"分仓",row["pz_link_id"] or "待核实")
+    for row in a['logs'][:8]:
+        t=datetime.datetime.fromtimestamp(row['ts'],datetime.timezone(datetime.timedelta(hours=8)))
+        print(t.strftime('%m-%d %H:%M:%S'),"A 群" if row.get("peer")==data["source"]["peer"] else "B 群",
+              '#'+row['mid'],row['tool'],row['decision'],row['detail'],
+              ("总耗时 %.2f 秒"%(row["total_ms"]/1000)) if row.get("total_ms") is not None else "")
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except Exception as exc:
+        sys.exit('连接失败 · '+type(exc).__name__)

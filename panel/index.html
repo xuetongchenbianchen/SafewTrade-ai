@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SafeW · EasiCoin 跟单控制台</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><header><div><strong><b aria-hidden="true"></b> SafeW <span> / </span> EasiCoin</strong><div id="connect">正在连接</div></div></header>
+<main>
+<div class="top"><div><small>USDT 永续合约</small><h1>跟单控制台</h1></div><div class="row"><strong id="mode">待核对</strong><button id="stop">全部停止</button></div></div>
+<div id="alert" hidden role="alert"></div><div id="result" hidden role="status"></div>
+<div id="auth" hidden>请在 Mac 终端运行 SSH 连接命令，再打开终端显示的完整私密链接。</div>
+<div id="dashboard" hidden>
+<div class="grid"><div>
+<section><div class="title"><h2>SafeW 群消息</h2><span id="sourceStatus"></span></div>
+<strong id="group"></strong><small id="peer"></small>
+<div id="subscriptions"></div>
+<p id="message"></p><div id="filebox">
+<label for="file">从 Mac 导入 client-config.json</label><input id="file" type="file" accept=".json">
+<p>请选择本机保存的 client-config.json。请勿选择登录会话或交易所密钥文件。</p>
+</div>
+<img id="qr" alt="用 SafeW 扫码授权" hidden>
+<div class="row"><button class="main" id="login">导入并获取二维码</button><button id="pause">暂停采集</button></div>
+</section>
+<section><div class="title"><h2>AI 工具调用</h2><span id="aiState">待核对</span></div>
+<strong id="model"></strong><small id="endpoint"></small><p id="aiHint"></p>
+<details><summary>连接和隐私设置</summary>
+<p>A 群发送候选文字及必要的策略状态。B 群实盘开启后，将指定发布者通过敏感检查的实时文字发给第三方 CloudUV。不会发送账户余额、交易密钥、群 ID 或图片。会产生模型费用。</p>
+<label>CloudUV API Key<input id="aiKey" type="password" autocomplete="new-password" placeholder="留空使用已保存密钥"></label>
+<label class="check"><input type="checkbox" id="aiConsent">同意 CloudUV 处理筛选后的交易文本</label>
+<div class="row actions"><button id="ai-config">验证并启用 AI</button></div>
+</details></section>
+<section><div class="title"><h2>EasiCoin 账户</h2><span id="keyStatus"></span></div>
+<div class="balance"><div>钱包余额 <strong id="total">—</strong></div><div>可用余额 <strong id="available">—</strong></div></div><small id="stamp"></small>
+<p>请在交易所核对 USDT 分仓、合约全仓和实际杠杆。密钥仅需合约读取和交易权限，建议绑定服务器 IP。</p>
+<label>Access Key<input id="key" type="password" autocomplete="off" placeholder="只在首次连接或换密钥时填写"></label>
+<label>Secret Key<input id="secret" type="password" autocomplete="new-password" placeholder="保存后不会回显"></label>
+<button id="account">保存并读取余额</button>
+<div id="inspect" hidden><p>只读核对持仓、挂单和保证金模式。不会修改杠杆或提交订单。</p>
+<label>要检查的合约<input id="symbol" value="ETHUSDT"></label><button id="check">检查开仓条件</button>
+<pre id="diagnosis" hidden></pre></div></section>
+<section><h2>A 群 · 信号与实盘设置</h2>
+<p id="savedRules" hidden></p>
+<p id="a-scope"></p>
+<label>A 群策略数（留空不限）<input id="a-count" inputmode="numeric" placeholder="不限"></label>
+<small>不同的开仓信号可同时跟随。跟进须由同一发布者明确策略号或回复原单。重复的活动策略号会被拦截。</small>
+<button id="resolve-a" hidden>核对并解除 A 群授权告警</button>
+<label>允许的合约<input id="symbols" value="ETHUSDT" placeholder="多个合约用英文逗号分隔"></label>
+<div id="lossOption" hidden>
+<label class="check"><input type="checkbox" id="fixedLoss">按止损金额计算开仓数量</label>
+<div id="lossSettings" hidden>
+<label>单笔止损预算（USDT）<input id="lossUSDT" inputmode="decimal" autocomplete="off" placeholder="填写允许的预计亏损金额"></label>
+<p>仅开首仓。用止损预算除以入场价与止损价的价差，按合约步长向下取整。忽略原文仓位比例和补仓价。预算不含手续费和滑点，实际损失可能更高。</p>
+</div></div>
+<div id="signalSizeOption" hidden><label class="check"><input type="checkbox" id="signalSize">使用原文仓位比例，不另设每笔比例上限</label></div>
+<div class="pair"><label>每笔保证金上限 %<input id="percent" inputmode="decimal" placeholder="填写比例上限"></label>
+<label><span id="leverageLabel">杠杆上限 ×</span><input id="leverage" inputmode="numeric" placeholder="填写倍数上限"></label></div>
+<p id="percentHint">按原文仓位比例计算，超限跳过。首仓和补仓各用一份预算，最多补一次。</p>
+<p>分仓＋全仓共用账户可用资金，亏损可能超过单笔保证金预算。只处理开启后收到且发布不超过 120 秒的新信号。</p>
+<p>市价首仓的报价或最新成交价向不利方向偏离信号价超过 0.5% 时跳过。首仓全部成交并核实保护后，按原文补仓价挂一次计划限价单。最新成交价触发，触发价与限价相同。触发后可能未成交。</p>
+<p>当前只按群 ID 验证来源。该群任何成员发出的匹配消息均可能开仓。开启 AI 实盘后，校验通过的开仓、撤单、停补仓、调整止损和平仓信号会自动执行，不再逐笔询问。跟进默认核实同一发布者和关联策略。</p>
+<label>原单和跟进均无发布者身份时
+<select id="a-anonymous">
+<option value="deny">禁止无身份的跟进操作</option>
+<option value="reply">信任群内发言，须明确回复原开仓消息</option>
+<option value="unique">信任群内发言，可按唯一策略号或原单回复操作</option>
+</select></label>
+<small>选择信任群内发言后，系统无法证明跟进与开仓来自同一人。若任一条带身份，仍必须两者完全一致。</small>
+<label class="check"><input type="checkbox" id="a-reuse">允许同号同入场价的不同详细单独立开仓</label>
+<small>同号有多笔时须回复原单。相同交易参数仍受 24 小时防重复限制。</small>
+<p id="entryDefaults"></p>
+<label class="check"><input type="checkbox" id="trust">我接受上述群消息触发真实资金交易的风险</label>
+<input id="confirm" aria-label="确认实盘跟单" placeholder="输入「确认实盘跟单」"><button class="live" id="arm" disabled>开启 A 群自动实盘</button>
+<button id="stop-a">停止 A 群</button>
+<p id="hint"></p></section>
+<section><div class="title"><h2>B 群 · 波段策略</h2><span id="swing-status"></span></div>
+<p id="swing-summary"></p>
+<p id="b-scope"></p>
+<button id="resolve-b" hidden>核对并解除 B 群授权告警</button>
+<p>按钱包本金 × 原文亏损比例控制整条策略的计划损失。首仓和补仓共用一份风险预算。单档按合约步长向下取整，多档还须确保可对半退出。亏损仍可能受滑点和手续费影响。</p>
+<p>单档止盈按目标价全平。两档或三档时，倒数第二档止盈 50%，最后一档退出余仓。三档时的第一档仅供查看。确认减半成交后，在线服务将余仓止损移到实际均价附近，按价格步长向盈利侧取整，不计费用。短时采集断线不影响已授权保护。重启后仅恢复归属和保护均核实的正常自动仓位。</p>
+<details><summary>查看或修改 B 群规则</summary>
+<label>授权发布者<select id="sender"></select></label>
+<label>合约杠杆预设（可留空）<input id="b-lev" placeholder="例如 BTCUSDT=200,LTCUSDT=75"></label>
+<small>首仓核对交易所同方向的空仓设置和本群合约预设。已知设置冲突时跳过。程序不借用其他分仓的杠杆，也不修改交易所设置。</small>
+<div class="pair"><label>单笔风险上限 USDT<input id="b-loss" placeholder="按信号"></label>
+<label>总风险上限 USDT<input id="b-total" placeholder="可用余额"></label></div>
+<label>风险预算内费用滑点预留 %<input id="b-buffer" value="0"></label>
+<div class="pair"><label>B 群策略数（留空不限）<input id="b-count" inputmode="numeric" placeholder="不限"></label>
+<label>每合约策略数（留空不限）<input id="b-symbol" inputmode="numeric" placeholder="不限"></label></div>
+<label>账户总策略数（留空不限）<input id="b-all" inputmode="numeric" placeholder="不限"></label>
+<small>两群新单按可用资金和合约实时敞口核验。停管策略不占编号和并发名额。旧仓仍可能占用资金，异常仓单请在交易所确认。</small>
+<small>开仓只使用单条完整参数，预告不参与。市价开仓时可成交报价或最新价向不利方向偏离参考价超过 0.5% 就跳过。</small>
+<label class="check"><input type="checkbox" id="b-near" checked>附近挂单按原文参考价</label>
+<label class="check"><input type="checkbox" id="b-near-market">完整参数单只写「附近多／空」且未写委托方式时按市价开仓</label>
+<label class="check"><input type="checkbox" id="b-add" checked>详细单写明等量补仓和价格时，首仓全部成交并核实保护后提前挂一次计划限价单，无需再次确认</label>
+<label class="check"><input type="checkbox" id="b-by-coin" checked>允许无回复但能唯一关联原单的币种跟进</label>
+<button id="swing-config">保存 B 群规则</button>
+</details>
+<pre id="b-configured" hidden></pre>
+<p id="b-margin-state" hidden></p>
+<div id="b-margin-choice" hidden>
+<label class="check"><input id="b-estimate-at-max" type="checkbox" checked autocomplete="off" aria-describedby="b-margin-hint">按合约和风险档位允许的最高杠杆估算保证金</label>
+<small id="b-margin-hint">适用于 B 群所有合约的首仓。先按止损风险计算币数，再估算首仓和计划补仓所需保证金。已知杠杆较低时还会按该倍数检查资金。杠杆未知时也可能真实开仓，实际占用可能更高。程序不修改交易所杠杆，成交后核实本仓设置。取消勾选启用严格模式，杠杆未知时跳过。</small>
+</div>
+<label class="check"><input id="b-trust" type="checkbox">确认已保存的 B 群规则，若启用等量补仓将自动提前挂计划限价单。同意将指定发布者的实时文字（可能含闲聊）发给 CloudUV 解析，接受真实资金交易及重启恢复风险</label>
+<input id="b-confirm" placeholder="输入「确认实盘跟单」" aria-label="B 群实盘确认">
+<div class="row"><button class="live" id="swing-arm" disabled>开启 B 群自动实盘</button><button id="stop-b">停止 B 群</button></div>
+</section></div>
+<div>
+<section><div class="title"><h2>开仓条件核对</h2><small>仅查询</small></div>
+<p id="stream-status"></p>
+<label>USDT 永续合约<input id="probe-symbol" value="ETHUSDT" maxlength="24" autocomplete="off"></label>
+<button id="probe">查询两群多空条件</button>
+<pre id="probe-result" hidden></pre>
+<small>查询已保存规则、账户可用资金和合约杠杆，不修改设置。下单时仍会检查原文、价格、数量、保证金和实时仓单。</small>
+</section>
+<section><div class="title"><h2>当前策略</h2><span id="stage">无持仓记录</span></div>
+<button id="notify-local">启用本页告警通知</button>
+<small>仅当前页面打开时有效。通知不包含交易内容。</small>
+<div id="active-runs"></div><p id="detail">等待新的合规策略</p><pre id="run" hidden></pre><button id="resolve" hidden>已核对交易所，复查空仓</button>
+<small>停止后禁止新挂单，在线时尝试撤销本策略的未成交余单。交易所计划单在服务离线或撤单确认前仍可能成交。已有持仓不会自动平仓，请核对交易所。</small></section>
+<section><div class="title"><h2>B 群计划与本地对照</h2><span id="draft-count"></span></div>
+<small>汇总只做核对。不会补历史单，也不会接管手工仓。</small>
+<div class="scroll" id="swing-plans"></div>
+<details><summary>最新汇总与未关联项目</summary><div id="snapshots"></div></details></section>
+<section><div class="title"><h2>接收与 AI 分析</h2><small>北京时间</small></div><p id="queue-stats"></p><p id="quality"></p><div class="scroll" id="aiHistory"></div></section>
+<section><div class="title"><h2>委托与保护记录</h2><small>北京时间</small></div>
+<small>“已交执行器”只表示已进入执行流程。请核对成交币数和保护状态。</small>
+<div id="order-steps" class="scroll"></div></section>
+<section><div class="title"><h2>信号处理记录</h2><small>北京时间</small></div><div id="logs" class="scroll"></div></section>
+<section><div class="title"><h2>最近群消息</h2><select aria-label="消息群" id="group-view"><option value="0">A 群</option><option value="1">B 群</option></select></div><div id="messages" class="scroll"></div></section>
+<section><h2>信号演练</h2><p>B 群本地演练仅检查外发条件，CloudUV 演练可查看 AI 识别的币种和参数。两种演练均不会下单。A 群关闭跟单并连接账户后，可在本地演练中按当前设置试算。</p>
+<label>按该群规则演练<select id="preview-group"><option value="0">A 群</option><option value="1">B 群</option></select></label><textarea rows="6" id="text" placeholder="粘贴开仓信号或跟进指令，例如「策略一上保护」「退保」"></textarea>
+<div class="row"><button id="preview">本地演练</button><button id="ai-preview">发给 CloudUV 演练</button></div><pre id="output" hidden></pre></section>
+</div></div></div></main></body></html>

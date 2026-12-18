@@ -1,0 +1,2 @@
+# Optional private WebSocket hints. The pinned sync client rejects redirects.
+websockets==15.0.1

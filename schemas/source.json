@@ -1,0 +1,40 @@
+{
+  "source_url": "https://raw.githubusercontent.com/LonamiWebs/Telethon/723fbd570f2cc560c11b6f4dc4d98678e26b2166/telethon_generator/data/api.tl",
+  "sha256": "a5110909d1c88f8858263bac74c3ca3443cb02e34f71f7f830301ca76cf62f3a",
+  "declared_layer": 177,
+  "usage": "只作通用 TL 响应类型定义；SafeX 已核对差异在单独覆盖文件中声明；不意味着完整兼容。",
+  "additional_schema": {
+    "source_url": "https://raw.githubusercontent.com/LonamiWebs/Telethon/47178dfaef64612de19a186d01d098abd0aa5d73/telethon_generator/data/api.tl",
+    "sha256": "e447f36c77d29528496ba50bba150f93d90641232d01fbb0fe1d55ddf1eb29f7",
+    "declared_layer": 176
+  },
+  "safex_evidence": {
+    "advertised_layer": 177,
+    "observed_message_constructor": "a66c7efc",
+    "observed_channel_constructor": "0aadfc8f",
+    "observed_user_constructor": "215c4438",
+    "note": "这些主类型的布局与 layer 176 对应定义匹配；并非单凭客户端声明的层号假定兼容。",
+    "additional_user_constructor": {
+      "constructor": "b4c55ead",
+      "apk_class": "org.safew.tgnet.TLRPC$TL_user_layer170",
+      "apk_sha256": "e3cba7a40ed1a69346109751079e63386316a13fa014a18562a4bda18e8e66b0",
+      "read_and_write_verified": true,
+      "extra_fields": [
+        "need_passwd:flags2.30?true",
+        "origin_name:flags2.29?string",
+        "email:flags2.28?string"
+      ]
+    },
+    "additional_message_action_constructor": {
+      "constructor": "83d8bdeb",
+      "apk_class": "org.safew.tgnet.TLRPC$ST_messageActionUserIsContact",
+      "fields": [],
+      "read_and_write_verified": true
+    },
+    "channel_delta": {
+      "constructor": "0aadfc8f",
+      "field": "protectedChat:flags2.30?true",
+      "read_and_write_verified": true
+    }
+  }
+}

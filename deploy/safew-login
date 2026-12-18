@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -I
+"""Use a client's SafeW application registration over SSH. Never import an account session."""
+import base64
+import http.client
+import json
+import re
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+TOKEN = Path("/var/lib/safew-easi/panel-token")
+CLEAR = "\x1b[0m\x1b[2J\x1b[H"
+
+
+class LoginError(Exception):
+    pass
+
+
+def config(raw):
+    if len(raw) > 16384:
+        raise LoginError("文件过大，请使用原项目的 client-config.json。")
+    try:
+        obj = json.loads(raw)
+        api_id, api_hash = obj["api_id"], obj["api_hash"]
+        if type(api_id) is not int or not 0 < api_id < 2**31:
+            raise ValueError
+        if not isinstance(api_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+            raise ValueError
+        if any(key in obj for key in ("auth_key_hex","auth_key","server_salt_hex","session","password")):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise LoginError("文件格式不符。请只用 client-config.json，不要传账号会话或密钥。") from None
+    return {"api_id":api_id, "api_hash":api_hash}
+
+
+def console(path, payload=None):
+    if path not in ("/status","/login","/qr") or (path == "/login") != (payload is not None):
+        raise LoginError("请求路径异常")
+    conn = http.client.HTTPConnection("127.0.0.1",18746,timeout=8)
+    try:
+        headers = {"Authorization":"Bearer "+TOKEN.read_text().strip(),"Content-Type":"application/json"}
+        conn.request("GET" if payload is None else "POST",path,
+                     body=json.dumps(payload).encode() if payload is not None else None,headers=headers)
+        resp = conn.getresponse()
+        if resp.status == 404 and path == "/qr":
+            return None
+        if resp.status != 200:
+            raise LoginError("登录服务暂时不可用或正在连接，请等待几秒后重试。")
+        return json.loads(resp.read(1024*1024))
+    finally:
+        conn.close()
+
+
+def grid(encoded):
+    svg = ET.fromstring(base64.b64decode(encoded,validate=True))
+    x, y, width, height = map(int,svg.attrib["viewBox"].split())
+    if x or y or width != height or not 29 <= width <= 185:
+        raise ValueError
+    rows = [[False]*width for _ in range(height)]
+    path = svg.find("{http://www.w3.org/2000/svg}path").attrib["d"]
+    tile = re.compile(r"M(\d+),(\d+)H(\d+)V(\d+)H(\d+)z")
+    pos = 0
+    for m in tile.finditer(path):
+        a,b,c,d,e = map(int,m.groups())
+        if m.start()!=pos or (c,d,e)!=(a+1,b+1,a) or c>width or d>height:
+            raise ValueError
+        rows[b][a]=True
+        pos=m.end()
+    if not pos or pos!=len(path):
+        raise ValueError
+    return rows
+
+
+def draw(encoded):
+    rows = grid(encoded)
+    if len(rows)%2:
+        rows.append([False]*len(rows[0]))
+    # Black ink on white, two vertical modules per monospace terminal cell.
+    return "\n".join("\x1b[0;30;107m"+"".join(" ▀▄█"[int(a)+2*int(b)] for a,b in zip(top,bottom))
+                     +"\x1b[0m" for top,bottom in zip(rows[::2],rows[1::2]))
+
+
+def main():
+    raw = b"" if sys.stdin.isatty() else sys.stdin.buffer.read(16385)
+    state = console("/status")
+    s = state["source"]
+    if state["engine"]["armed"]:
+        raise LoginError("实盘已开启，请先在管理页关闭跟单后再处理登录。")
+    if s["connected"]:
+        print("SafeW 已登录，正在采集指定群。无需重复扫码。")
+        return
+    if s["phase"] in ("idle","paused","error"):
+        payload = {}
+        if not s["session"]:
+            if raw.strip():
+                payload = {"config":config(raw)}
+            elif not s["configured"]:
+                raise LoginError("未收到注册配置。请从 Mac 终端通过输入重定向提供 client-config.json。")
+        console("/login",payload)
+        del payload
+    del raw
+    print("正在连接 SafeW，请稍候。",flush=True)
+    deadline = time.monotonic()+645
+    qr = 0
+    confirmed = False
+    while time.monotonic() < deadline:
+        current = console("/status")["source"]
+        if current["connected"]:
+            print(CLEAR+"SafeW 已登录，已连接指定群。可以关闭此终端。",flush=True)
+            return
+        if current["phase"] in ("error","paused"):
+            msg = "".join(ch for ch in current["message"] if ch.isprintable())[:160]
+            raise LoginError(msg)
+        if current["session"] and not confirmed:
+            print(CLEAR+"SafeW 已授权，正在核对目标群。",flush=True)
+            confirmed=True
+            deadline=time.monotonic()+60
+        if current["qr"] and current["qr"] != qr:
+            image=console("/qr")
+            if image:
+                matrix = draw(image["svg"])
+                print(CLEAR+matrix+"\n请用 SafeW 扫码并核对新设备。请勿分享截图。",flush=True)
+                qr=current["qr"]
+        elif not current["qr"] and qr:
+            print(CLEAR+"正在等待授权或刷新二维码…",flush=True)
+            qr=0
+        time.sleep(1.5)
+    raise LoginError("已保存会话，目标群仍在核对。" if confirmed else "扫码已超时，请重试。")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except LoginError as exc:
+        sys.exit(CLEAR+str(exc))
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(1)
+    except Exception as exc:
+        sys.exit(CLEAR+"登录连接失败 · "+type(exc).__name__+"，请联系服务器维护者。")

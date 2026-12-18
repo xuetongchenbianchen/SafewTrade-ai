@@ -1,0 +1,10 @@
+The schemas/ directory includes frozen, unmodified TL schema declarations from
+Telethon (layers 176 and 177). Their exact URLs and SHA-256 digests are recorded
+in schemas/source.json. The root Telethon license is MIT and is included as
+schemas/TELETHON-LICENSE.txt. The SafeX-specific overrides are maintained by
+this project based on the user's verified installed client version.
+
+The independent connector installs cryptography 46.0.5 (Apache-2.0 OR BSD-3-Clause)
+and qrcode 8.2 (BSD license) as separate Python dependencies. Their distributions
+contain the corresponding license files. Neither those Python packages nor
+third-party APKs/native libraries are bundled in the source archive.

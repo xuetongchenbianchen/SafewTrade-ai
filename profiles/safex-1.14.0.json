@@ -1,0 +1,14 @@
+{
+  "package_name": "com.ekhizc.carterocourrier",
+  "version_name": "1.14.0",
+  "version_code": 114009,
+  "signer_sha256": [
+    "6b06fbece91728fcd59f3d8e31eb2ff7fad5555972bad00fa535bd48da285e5d",
+    "12720e2afec52964937263137fd2484c60fb2e4e8c022db0b2a10b00d6dfa3d1"
+  ],
+  "protocol_layer": 177,
+  "account_namespace": "org.safew.messenger",
+  "protocol_namespace": "org.safew.tgnet",
+  "sample_base_apk_sha256": "e3cba7a40ed1a69346109751079e63386316a13fa014a18562a4bda18e8e66b0",
+  "validation_level": "static_apk_abi_only_runtime_pending"
+}
