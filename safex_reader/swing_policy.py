@@ -3,7 +3,7 @@ from decimal import Decimal as D
 import re
 from .entry_limits import maximum_leverage, maximum_margin
 from .easicoin import (Blocked, require, dec, number, positive, strategy_limit, UNLIMITED,
-                       check_add_price, entry_body)
+                       check_add_price, entry_body, validate_multiplier)
 
 VERSION=4
 
@@ -43,6 +43,11 @@ def policy(raw):
     for field in ("near_limit","near_market","manual_add","symbol_actions","allow_mirror"):
         require(type(raw.get(field,False)) is bool,"选择项无效")
         rules[field]=raw.get(field,False)
+    # Keep older stored authorizations byte-for-byte equivalent when disabled.
+    for field in ("plain_market","ai_aliases","disclaimer_plan"):
+        require(type(raw.get(field, False)) is bool,"选择项无效")
+        if raw.get(field):
+            rules[field] = True
     return rules
 
 
@@ -53,20 +58,40 @@ def exit_prices(targets):
     return (targets[-2] if len(targets)>1 else None),targets[-1]
 
 
+def entry_method(plan, rules):
+    method=plan["method"]
+    if method is None and plan.get("origin")=="ai":
+        if plan.get("disclaimer_plan") is True and rules.get("disclaimer_plan"):
+            return "MARKET"
+        if plan["near"] and rules.get("near_market"):
+            return "MARKET"
+        if not plan["near"] and plan.get("plain_entry") is True and rules.get("plain_market"):
+            return "MARKET"
+    return method
+
+
 def fields(plan,rules):
     require(plan and not plan["issues"],"参数关联有歧义")
     require(plan["author"]==rules["sender"],"发布者未经授权")
-    method=plan["method"]
-    if method is None and plan["near"] and plan.get("origin")=="ai" and rules.get("near_market"):
-        method="MARKET"
-    require(method in ("LIMIT","MARKET"),"未明确开仓方式且不符合附近价市价规则")
+    require(not plan.get("disclaimer_plan") or (plan.get("origin")=="ai" and rules.get("disclaimer_plan")),
+            "未授权按免责声明标记开仓")
+    require(not plan.get("ai_alias") or (plan.get("origin")=="ai" and rules.get("ai_aliases")),
+            "未授权按 AI 识别的中文币名开仓")
+    method=entry_method(plan,rules)
+    require(method in ("LIMIT","MARKET"),"未明确开仓方式且不符合已授权的附近价或价格加方向市价规则")
     require(method!="LIMIT" or not plan["near"] or rules["near_limit"],
             "附近挂单尚未授权按原参考价委托")
     first,final=exit_prices(plan["targets"])
-    return dict(contract_candidate=plan["symbol"],entry_type=method,direction=plan["direction"],
+    result=dict(contract_candidate=plan["symbol"],entry_type=method,direction=plan["direction"],
                 reference_entry=plan["entry"],take_profit=final,stop_loss=plan["stop"],
                 add_entry=plan.get("add") if rules["manual_add"] else None, strategy_label=None,
                 risk_percent=plan["risk"],targets=plan["targets"],first_tp=first,swing=True)
+    if plan.get("disclaimer_plan") is True:
+        result["disclaimer_plan"]=True
+    if plan.get("dual_entry") is True:
+        require(plan.get("origin")=="ai" and result["add_entry"],"双价分批入场需要启用 B 群等量补仓")
+        result["dual_entry"]=True
+    return result
 
 
 class CostChanged(Blocked):
@@ -195,7 +220,8 @@ def filled_leverage(run,pos,info,tiers,gross):
     return actual
 
 
-def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=None,planned=None):
+def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=None,planned=None,
+         keep_reference_limit=False,follow_multiplier=1):
     symbol=f["contract_candidate"]
     require(symbol==info["symbol"]==ticker["symbol"] and symbol in rules["leverage"],"波段合约规格不符")
     leverage=rules["leverage"][symbol]
@@ -218,6 +244,14 @@ def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=N
     last,mark=positive(ticker["last_price"]),positive(ticker["mark_price"])
     sl=positive(f["stop_loss"])
     ref=positive(f["reference_entry"])
+    # Both snapshots use the original signal price. Once a marked order has
+    # exceeded the adverse threshold it can only be submitted at that limit.
+    excessive=any((v-ref)*sign>ref*D(".005") for v in (quote,last))
+    reference_limit=(run is None and f["entry_type"]=="MARKET"
+                     and f.get("disclaimer_plan") is True and rules.get("disclaimer_plan") is True
+                     and (excessive or keep_reference_limit))
+    require(not keep_reference_limit or reference_limit,"原价挂单授权已变化")
+    limit=limit or reference_limit
     first,final=exit_prices(f["targets"])
     far=positive(final)
     split=first is not None
@@ -234,20 +268,25 @@ def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=N
     if run is not None:
         require(planned is not None and rules.get("manual_add") is True and run.get("leg")==2
                 and not run.get("half_done"),"未授权计划补仓或已减仓")
+        # Adds belong to the submitted plan, including older 1x strategies.
+        submitted=run.get("budget_plan") or run["ai_plan"]
+        follow_multiplier=submitted.get("follow_multiplier",1)
         entry,limit=add,planned=="Limit"
+        if f.get("dual_entry"):
+            require(limit and (quote-add)*sign>0,"第二档须按原价挂限价单，当前报价已触及或越过该价")
     elif limit:
-        require((quote-ref)*sign>0,"限价已可成交，禁止追单")
+        require(reference_limit or (quote-ref)*sign>0,"限价已可成交，禁止追单")
         entry=ref
     else:
-        require(all((v-ref)*sign<=ref*D(".005") for v in (quote,last)),"波段市价偏离超过 0.5%")
+        require(not excessive,"波段市价偏离超过 0.5%")
         entry=quote
     if add and not run:
         require(all((x-add)*sign>0 for x in (quote,last,mark)),"已越过补仓参考价")
+    follow_multiplier=validate_multiplier(follow_multiplier)
     capital=positive(rules.get("capital") or wallet[0])
-    budget=capital*positive(f["risk_percent"])/100
+    budget=capital*positive(f["risk_percent"])*follow_multiplier/100
     if run:
         # Keep the initial allocation. Fees or a wallet top-up cannot raise the budget.
-        submitted=run.get("budget_plan") or run["ai_plan"]
         budget=min(budget,positive(submitted["loss_usdt"]))
     if rules.get("loss_cap"):
         budget=min(budget,positive(rules["loss_cap"]))
@@ -257,7 +296,9 @@ def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=N
     step=positive(lot["qty_step"])
     min_qty=positive(lot['min_trading_qty'])
     parts=2 if split else 1
-    increment=step*parts
+    # Scale the sizing increment with the budget to preserve the rounded 1x
+    # quantity. Exchange lots, minimums and all submitted caps stay in coins.
+    increment=step*parts*follow_multiplier
     distance=abs(entry-sl)
     if run:
         qty=positive(run["filled"])
@@ -298,9 +339,14 @@ def size(f,rules,wallet,info,risks,ticker,*,run=None,qty_cap=None,estimate_cap=N
         if leverage is None:
             estimate.update(margin_leverage=divisor,entry_leverage_cap=dec(positive(lf["max_leverage"])))
     require(loss+mm<wallet[1],"波段可用余额不足")
-    body=entry_body(symbol,sign==1,qty,far,sl,entry,limit=limit,planned=planned)
+    # A dual entry rests at the second price immediately after the protected
+    # first fill. Explicit equal-size add instructions keep their Stop order.
+    body=entry_body(symbol,sign==1,qty,far,sl,entry,limit=limit,
+                    planned=None if f.get("dual_entry") else planned)
+    if reference_limit:
+        estimate["reference_limit"]=True
     return dict(body=body,leverage=leverage,leverage_source=rules.get("leverage_source","B 群合约预设"),**estimate,
-                notional=dec(notional),
+                follow_multiplier=follow_multiplier,base_qty=dec(qty/follow_multiplier),notional=dec(notional),
                 add_qty=dec(qty) if add and not run else None,first_tp=dec(near) if split else None,
                 step=dec(step),min_qty=dec(min_qty),
                 tick=pf["tick_size"],loss_usdt=dec(budget),usable_loss=dec(usable),leg_loss=dec(qty*abs(entry-sl)),

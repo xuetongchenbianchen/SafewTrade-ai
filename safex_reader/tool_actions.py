@@ -16,7 +16,7 @@ class ToolActions:
             require(not run, "已有运行策略")
             f = result['fields']
             self.check_duplicate(f)
-            return self.prepare(f,item['arm']['rules'])
+            return self.prepare(f,item['arm']['rules'],follow_multiplier=item.get("follow_multiplier",1))
         require(run and run.get('ai_plan') and not run.get("manual"),"缺少本次 AI 跟单的活动策略")
         original=run["event"]
         require(all(event[k]==original[k] for k in ('account_id','peer_id')), "跨群或跨账号操作")

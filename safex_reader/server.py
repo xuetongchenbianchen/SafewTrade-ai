@@ -17,7 +17,7 @@ from .store import Store
 from .venue_stream import VenueStream
 from .engine import Engine, reason
 from .ai_tools import parse_signal, local_reason, breakeven_args, BREAKEVEN_NOTE, NAMES
-from .easicoin import Blocked, RemoteError, policy, require
+from .easicoin import Blocked, RemoteError, dec, positive, policy, require, validate_multiplier
 from .protocol import ProtocolError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +86,10 @@ class App:
 
     def action(self, path, args):
         e, s = self.engine, self.source
+        if path in ('/preview','/ai-preview','/swing-preview','/swing-ai-preview','/arm','/swing-arm'):
+            multiplier=validate_multiplier(args.get("follow_multiplier",1))
+            # A text-only preview still inherits all server rules.
+            args={k:v for k,v in args.items() if k!="follow_multiplier"}
         if path=='/readiness':
             return diagnostics.probe(e,args.get('symbol'))
         if path=='/stop':
@@ -99,13 +103,27 @@ class App:
         if path=='/resume-protection':
             return e.resume_protection(args)
         if path=='/swing-preview':
-            return json.dumps(dict(可发送=swing_ai.eligible(args['text']),
-                                   说明="仅检查外发条件。B 群指令由 AI 解析，可用 CloudUV 演练，不会下单。"),
+            eligible=swing_ai.eligible(args['text'])
+            marked=isinstance(args['text'],str) and swing_ai.has_plan_marker(args['text'])
+            direct=eligible and marked and bool((e.swing_rules or {}).get("disclaimer_plan"))
+            return json.dumps(dict(跟单倍率=multiplier,可发送=eligible,命中开仓标记=marked,按当前规则直接提取开仓参数=direct,
+                                   说明="仅在本地检查外发条件和开仓标记，不会发送消息或下单。"),
                               ensure_ascii=False,indent=2)
         if path=='/swing-ai-preview':
             require(args.get("consent") is True and e.ai.ready(),"请确认单次调用模型")
-            data=swing_ai.interpret(e.ai.client,e.ai.model,args["text"])
+            data=swing_ai.interpret(e.ai.client,e.ai.model,args["text"],
+                                    disclaimer_plan=(e.swing_rules or {}).get("disclaimer_plan",False))
             if data["kind"]=="plan":
+                data.update(跟单倍率=multiplier,整单计划定损比例=dec(positive(data["risk"])*multiplier)+"%")
+                if (e.swing_rules or {}).get("loss_cap") or (e.swing_rules or {}).get("total_loss"):
+                    data.update(预算说明="此比例尚未计入已设的单笔或账户风险上限")
+                if data.get("disclaimer_plan") and data["method"]!="LIMIT":
+                    data.update(价格规则="市价不利偏离超过 0.5% 时按原参考价挂限价单")
+                if data.get("ai_alias") and not (e.swing_rules or {}).get("ai_aliases"):
+                    data.update(按当前规则="跳过，未授权按 AI 识别的中文币名开仓")
+                elif data["method"] is None:
+                    method=swing_policy.entry_method(dict(data,origin="ai"),e.swing_rules or {})
+                    data.update(按当前规则="市价开仓" if method=="MARKET" else "跳过，未匹配市价规则")
                 first,final=swing_policy.exit_prices(data["targets"])
                 if first is None:
                     data.update(止盈方式="单档全平")
@@ -115,8 +133,14 @@ class App:
             return json.dumps(data,ensure_ascii=False,indent=2)
         if path == '/ai-preview':
             require(args.get("peer",PEER)==PEER,"请使用 B 群演练")
-            return e.ai.preview(args["text"])
+            return e.ai.preview(args["text"],follow_multiplier=multiplier)
         with self.actions:
+            if path=='/follow-multiplier':
+                require(args.get("confirm")=="确认调整跟单倍率","请确认调整跟单倍率")
+                e.set_follow_multiplier(args.get("peer"),args.get("account"),args.get("follow_multiplier"),
+                                        args.get("expected_multiplier"),args.get("multiplier_revision"))
+                group="A" if args["peer"]==PEER else "B"
+                return f"{group} 群新信号已切换至 {args['follow_multiplier']} 倍，已接收的信号及原补仓计划保持不变"
             if path=='/listen':
                 require(not e.live and not e.swing_pending and not e.pending_resume,"请先停止跟单")
                 s.select(args.get("peer"),args.get("enabled"))
@@ -133,8 +157,8 @@ class App:
                 require(not (e.swing_rules or {}).get("manual_add") or args.get("add_mode")=="Limit",
                         "补仓已改为提前挂计划限价单，请刷新页面核对规则")
                 e.arm_swing(conservative_margin=args.get("conservative_margin",False),
-                            estimate_at_max=args.get("estimate_at_max",False))
-                return "仅 B 群已开启，账户共享风险限额"
+                            estimate_at_max=args.get("estimate_at_max",False),follow_multiplier=multiplier)
+                return f"B 群实盘已开启，跟单倍率 {multiplier} 倍"
             if path == '/ai-config':
                 return e.ai.configure(args)
             if path == '/login':
@@ -161,16 +185,19 @@ class App:
                 f = p['fields']
                 result = dict(合约=f['contract_candidate'],方向=f['direction'],首仓类型=f['entry_type'],
                               参考价=f['reference_entry'],补仓=f['add_entry'],止盈=f['take_profit'],
-                              止损=f['stop_loss'],每笔保证金比例=f['position_percent_each_as_written']+"%",
+                              止损=f['stop_loss'],跟单倍率=multiplier,原文每笔仓位比例=f['position_percent_each_as_written']+"%",
                               原文杠杆=f['leverage_as_written'],开仓说明=local_reason(f))
+                inherit=e.signal_rules and set(args)=={'text'}
+                fixed=(e.signal_rules.get("loss_usdt") if inherit else args.get('sizing')=='fixed_loss')
+                if fixed:
+                    result['原文仓位比例（不参与计算）'] = result.pop('原文每笔仓位比例')
+                    result['补仓'] = '不补仓'
+                else:
+                    result['每笔保证金比例']=dec(positive(f['position_percent_each_as_written'])*multiplier)+"%"
                 if e.client and not e.live:
                     try:
-                        rules = (e.signal_rules if e.signal_rules and set(args)=={'text'}
-                                 else policy(args,allow_signal_size=bool(e.signal_rules)))
-                        if 'loss_usdt' in rules:
-                            result['原文仓位比例（不参与计算）'] = result.pop('每笔保证金比例')
-                            result['补仓'] = '不补仓'
-                        result.update(e.estimate(f,rules))
+                        rules = e.signal_rules if inherit else policy(args,allow_signal_size=bool(e.signal_rules))
+                        result.update(e.estimate(f,rules,follow_multiplier=multiplier))
                     except Exception as exc:
                         result['无法下单原因'] = reason(exc)
                 else:
@@ -182,8 +209,8 @@ class App:
                         "请确认目标群、身份风险和实盘授权")
                 require(args.get("mode") == "ai_auto","执行模式已变化，请刷新页面")
                 require('flat_confirmation' not in args, "首仓核验方式已更新，请刷新控制台")
-                e.arm(policy(args,allow_signal_size=bool(e.signal_rules and e.ai.enabled)))
-                return "实盘已开启，服务重启后将按本次授权自动恢复"
+                e.arm(policy(args,allow_signal_size=bool(e.signal_rules and e.ai.enabled)),follow_multiplier=multiplier)
+                return f"A 群实盘已开启，跟单倍率 {multiplier} 倍，服务重启后将按本次授权自动恢复"
             if path == '/resolve':
                 require(args.get('confirm')=='已核对交易所', '请先核对交易所')
                 e.resolve(args.get("run_id"),args.get("peer"))

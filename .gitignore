@@ -51,3 +51,18 @@ instance.lock
 *.tgz
 *.apk
 *.bundle
+
+# SafeW host configuration and runtime files
+/safew-multi/
+groups.env
+.envrc
+client-config.json
+session.json
+easicoin.json
+openai.json
+signal-rules.json
+swing-rules.json
+disabled-peers.json
+credentials.json
+api-keys.json
+*.secrets

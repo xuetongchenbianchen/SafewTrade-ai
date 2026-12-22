@@ -3,10 +3,11 @@ import hashlib
 import json
 import time
 from . import swing, swing_policy
-from .easicoin import Blocked, ExchangeError, RemoteError, require, number, positive, dec
+from .easicoin import Blocked, ExchangeError, RemoteError, require, number, positive, dec, validate_multiplier
 from .ledger import group, verify_pending, triggered_plan
 from .source import SWING, PEER, private_write
 from .planned_adds import ADD_TYPE
+from .multipliers import multiplier_session, multiplier_status, with_multiplier
 
 
 class Groups:
@@ -62,7 +63,7 @@ class Groups:
             self.swing_rules=rules
             self.swing_problem=""
 
-    def swing_signature(self,conservative_margin=False,estimate_at_max=False):
+    def swing_signature(self,conservative_margin=False,estimate_at_max=False,follow_multiplier=1):
         require(self.client and self.client.key and self.source.account_id and self.swing_rules,"B 群授权信息不完整")
         require(type(conservative_margin) is bool and type(estimate_at_max) is bool
                 and not (conservative_margin and estimate_at_max),"B 群保证金估算授权无效")
@@ -73,14 +74,14 @@ class Groups:
             signature["conservative_margin"]=True
         if estimate_at_max:
             signature["estimate_at_max"]=True
-        return signature
+        return with_multiplier(signature,follow_multiplier)
 
     def persist_swing(self,signature):
         with self.store.lock,self.db:
             self.db.execute("INSERT OR REPLACE INTO group_state VALUES(?,?)",
                             (SWING,json.dumps(signature) if signature else None))
 
-    def arm_swing(self,*,restore=None,conservative_margin=False,estimate_at_max=False):
+    def arm_swing(self,*,restore=None,conservative_margin=False,estimate_at_max=False,follow_multiplier=1):
         with self.guard:
             self.check_new_risk(SWING)
             require(not self.trial_job and not self.swing_arm and self.swing_rules,"B 群任务进行中或未配置")
@@ -89,11 +90,13 @@ class Groups:
                     and self.worker.is_alive(),"波段群、AI 或执行器未就绪")
             grant=json.loads(restore) if restore is not None else None
             if restore is not None:
-                require(isinstance(grant,dict) and conservative_margin is False and estimate_at_max is False,
+                require(isinstance(grant,dict) and conservative_margin is False and estimate_at_max is False
+                        and validate_multiplier(follow_multiplier)==1,
                         "B 群恢复授权无效")
                 conservative_margin=grant.get("conservative_margin",False)
                 estimate_at_max=grant.get("estimate_at_max",False)
-            signature=self.swing_signature(conservative_margin,estimate_at_max)
+                follow_multiplier=grant.get("follow_multiplier",1)
+            signature=self.swing_signature(conservative_margin,estimate_at_max,follow_multiplier)
             if restore is None:
                 grant=signature
             # Preserve old authorizations for first legs. They required a
@@ -108,7 +111,8 @@ class Groups:
         with self.guard:
             require(restore is self.swing_pending and client is self.client and not self.swing_arm
                     and self.source.ready(SWING) and self.ai.ready(SWING) and not self.stopping.is_set()
-                    and self.stop_epoch==epoch and signature==self.swing_signature(conservative_margin,estimate_at_max),
+                    and self.stop_epoch==epoch
+                    and signature==self.swing_signature(conservative_margin,estimate_at_max,follow_multiplier),
                     "波段授权已变化")
             self.check_new_risk(SWING)
             self.check_held(SWING,self.swing_rules)
@@ -117,11 +121,56 @@ class Groups:
             self.swing_arm=dict(since=time.time(),cursor=self.maxseq(),account=self.source.account_id,
                                 add_mode=grant.get("add_mode"),conservative_margin=conservative_margin,
                                 estimate_at_max=estimate_at_max,
-                                rules=self.swing_rules,peer=SWING,key_id=signature["key"])
+                                rules=self.swing_rules,peer=SWING,key_id=signature["key"],
+                                **multiplier_session(follow_multiplier))
             self.swing_pending=None
             self.swing_problem=""
             self.swing_retry=0
             self.swing_resume_note=""
+
+    def set_follow_multiplier(self, peer, account, follow_multiplier, expected_multiplier, multiplier_revision):
+        """Change future sizing only. Keep the arm identity used by in-flight controls."""
+        new=multiplier_session(follow_multiplier)
+        old=validate_multiplier(expected_multiplier)
+        require(peer in (PEER,SWING) and follow_multiplier!=old,"请核对目标群并选择新的跟单倍率")
+        with self.guard, self.store.lock:
+            arm=self.arm_for(peer)
+            require(arm and arm["account"]==account==self.source.account_id
+                    and not self.stopping.is_set() and not self.revoking[peer].is_set()
+                    and self.source.ready(peer) and self.ai.ready(peer) and not self.source.paused.exists(),
+                    "本群未开启或连接、授权已变化，请刷新面板")
+            self.check_new_risk(peer)
+            require(arm["follow_multiplier"]==old and multiplier_revision
+                    and arm["multiplier_revision"]==multiplier_revision,"跟单倍率或授权已变化，请刷新面板")
+            # Validate the original grant, including the account/key and any legacy
+            # absence of advance-add consent. Never regenerate unrelated permissions.
+            if peer==PEER:
+                row=self.db.execute("SELECT authorization FROM live_state WHERE id=1").fetchone()
+            else:
+                row=self.db.execute("SELECT authorization FROM group_state WHERE peer=?",(peer,)).fetchone()
+            require(row and row[0],"本群授权已失效")
+            saved=json.loads(row[0])
+            require(validate_multiplier(saved.get("follow_multiplier",1))==old
+                    and saved.get("add_mode")==arm.get("add_mode"),"本群授权已变化")
+            if peer==PEER:
+                require(arm["rules"]==self.resume_rules(row[0]) and arm["key_id"]==saved["key_id"],
+                        "A 群授权已变化")
+                persist=self.persist_live
+            else:
+                expected=self.swing_signature(arm["conservative_margin"],arm["estimate_at_max"],old)
+                if "add_mode" not in saved:
+                    expected.pop("add_mode")
+                require(saved==expected and arm["rules"]==saved["rules"] and arm["key_id"]==saved["key"],
+                        "B 群授权已变化")
+                persist=self.persist_swing
+            cursor=self.maxseq()
+            persist(with_multiplier(saved,follow_multiplier))
+            # The store lock orders this update against message capture. Keep the
+            # first previous value when several changes have no messages between.
+            changes=arm.setdefault("multiplier_changes",[])
+            if cursor>arm["cursor"] and (not changes or changes[-1][0]<cursor):
+                changes.append((cursor,old))
+            arm.update(new)
 
     def resume_swing(self):
         pending=self.swing_pending
@@ -200,7 +249,10 @@ class Groups:
         for i,b in enumerate(writes):
             role="entry" if i==0 else "add"
             link=b["order_link_id"]
-            last=run.get("last_add") if i and b.get("stop_order_type")=="Stop" else None
+            direct=i and run.get("fields",{}).get("dual_entry")
+            last=run.get("last_add") if direct or (i and b.get("stop_order_type")=="Stop") else None
+            if direct:
+                require(last,"双价入场缺少第二档原委托记录")
             ids=[oid for oid,v in owned.items() if v==role and (not last or oid!=last.get("parent_id"))]
             require(len(ids)==1 and links.get(link)==role and
                     all(b[k]==run["body"][k] for k in ("symbol","side","position_idx")),
@@ -348,6 +400,8 @@ class Groups:
         if data["kind"]=="plan":
             require(not plan["sources"] and plan["origin"]=="ai","新开仓只能使用本条详细参数单")
             fields=swing_policy.fields(plan,arm["rules"])
+            require(not fields.get("dual_entry") or arm.get("add_mode")==ADD_TYPE,
+                    "当前授权不支持双价分批入场")
             return dict(name="open_"+fields['entry_type'].lower(),fields=fields,arguments=data,
                         sources=plan["sources"],action="波段开仓"),None
         require(event.get("reply_to_id") or arm["rules"]["symbol_actions"],"请明确回复原参数单")
@@ -371,7 +425,7 @@ class Groups:
                         conservative_margin=bool(self.swing_arm and self.swing_arm.get("conservative_margin")),
                         estimate_at_max=bool(self.swing_arm and self.swing_arm.get("estimate_at_max")),
                         problem=self.swing_problem,resume_note=self.swing_resume_note,plans=[],summaries=list(view["summaries"].values())[-8:],
-                        drafts=len(view["drafts"]))
+                        drafts=len(view["drafts"]),**multiplier_status(self.swing_arm))
             for plan in reversed(view["plans"][-50:]):
                 record={k:v for k,v in plan.items() if k not in ("source","sources")}
                 r=self.runs.get(plan["id"])
@@ -381,6 +435,8 @@ class Groups:
                 if self.swing_rules:
                     try:
                         record["entry_type"]=swing_policy.fields(plan,self.swing_rules)["entry_type"]
+                        if r and r.get("reference_limit"):
+                            record.update(entry_type="LIMIT",reference_limit=True)
                     except Blocked as exc:
                         record["issue"]=record["issue"] or str(exc)
                 result["plans"].append(record)

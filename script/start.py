@@ -12,7 +12,7 @@ def start(api):
     status = api("/status")
     source, engine, ai = status["source"], status["engine"], status["ai"]
     if engine["armed"]:
-        print("实盘已经开启，未重复启动。可运行 safew-ai 查看状态。")
+        print(f"A 群实盘已经开启，新信号跟单 {engine.get('follow_multiplier',1)}×，未重复启动。")
         if "add_mode" in engine and not engine["add_mode"] and "loss_usdt" not in (engine.get("rules") or {}):
             print("当前为旧授权，只开首仓。重新开启 A 群后，新信号可提前挂补仓计划。")
         return
@@ -37,7 +37,7 @@ def start(api):
     args = dict(mode="ai_auto", account=source["account"], peer=source["peer"],
                 symbols=",".join(rules["symbols"]), leverage=rules["leverage"])
     cap = args["max_strategies"] = rules.get("max_strategies", "unlimited")
-    print("仅授权 A 群，策略并发", "不限" if cap=="unlimited" else cap, "。B 群授权保持不变。")
+    print("仅授权 A 群，新信号跟单 1×，策略并发", "不限" if cap=="unlimited" else cap, "。B 群授权保持不变。")
     occupied=sum(r["peer"]==peer and not r.get("review") for r in engine.get("runs",[]))
     if occupied:
         print("A 群已有",occupied,"条管理中的策略。停管记录不占并发名额。")

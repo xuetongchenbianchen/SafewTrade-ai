@@ -4,7 +4,7 @@ import time
 
 from . import swing_policy
 from .easicoin import Blocked, RemoteError, dec, number, positive, require
-from .ledger import ADD_PENDING, ADD_TERMINAL, group, triggered_plan
+from .ledger import ADD_PENDING, ADD_TERMINAL, group, triggered_plan, verify_second_limit
 from .source import SWING
 
 
@@ -20,11 +20,15 @@ class PlannedAdds:
         require(current.get("add_mode")==ADD_TYPE and not current.get("add_plan")
                 and not current.get("last_add") and not current.get("half_done")
                 and current["leg"]==1 and not current.get("manual") and current.get("can_add")
-                and b["pz_link_id"]==current["pz_link_id"] and b.get("stop_order_type")=="Stop"
-                and b.get("trigger_by")=="LastPrice" and b["order_type"]==ADD_TYPE
-                and positive(b["trigger_price"])==positive(current["fields"]["add_entry"])
-                and (ADD_TYPE!="Limit" or positive(b["price"])==positive(b["trigger_price"])),
+                and b["pz_link_id"]==current["pz_link_id"] and b["order_type"]==ADD_TYPE,
                 "计划委托参数或补仓资格已变化")
+        if current["fields"].get("dual_entry"):
+            verify_second_limit(current,b)
+        else:
+            require(b.get("stop_order_type")=="Stop" and b.get("trigger_by")=="LastPrice"
+                    and positive(b["trigger_price"])==positive(current["fields"]["add_entry"])
+                    and (ADD_TYPE!="Limit" or positive(b["price"])==positive(b["trigger_price"])),
+                    "计划委托参数或补仓资格已变化")
         plan=dict(body=b,order_id=None,status="Submitting",max_exec_qty="0",submitted=time.time(),
                   prior_children=run["prior_children"], key_id=self.arm_for(group(run))["key_id"],
                   estimate={k:v for k,v in order.items() if k!="body"})
@@ -114,7 +118,10 @@ class PlannedAdds:
         updated.pop("missing_at",None)
         if updated!=run["add_plan"]:
             run["add_plan"]=updated
-            self.save(run,"持仓中",ADD_PENDING.get(status,"补仓终态待核实 · "+status))
+            note=ADD_PENDING.get(status,"补仓终态待核实 · "+status)
+            if run["fields"].get("dual_entry") and status=="New":
+                note="第二档限价单已挂，等待成交"
+            self.save(run,"持仓中",note)
         return row
 
     def withdraw_plan(self,run,reason):
@@ -200,7 +207,8 @@ class PlannedAdds:
             self.ai.log(ev["message_id"],"计划撤单","拦截","撤单期间补仓已成交，未按原数量继续管理指令",
                         peer=ev["peer_id"],item=deferred)
         baseline=positive(run["filled"])
-        run.update(p["estimate"])
+        # Keep the opening leg's 1x quantity and consent alongside budget_plan.
+        run.update({k:v for k,v in p["estimate"].items() if k not in ("base_qty","follow_multiplier")})
         run.update(leg=2,body=p["body"],order_id=p["order_id"],baseline=dec(baseline),
                    prior_children=p["prior_children"],filled=dec(baseline+qty),last_fill=dec(qty),
                    max_exec_qty=dec(qty),submitted=p["submitted"],cancel=False,misses=0,

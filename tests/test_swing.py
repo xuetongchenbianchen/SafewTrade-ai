@@ -304,6 +304,108 @@ class Multi(TestCase):
         self.assertIsNone(detail["method"])
         self.assertEqual(detail["sources"],[])
 
+    def test_ai_asset_name_without_local_alias_uses_one_message(self):
+        self.arm(plain_market=True,ai_aliases=True)
+        text=SINGLE.replace("ETH","姨太").replace("市价","")
+        data=arguments(text,**dict(BASE,method=None,evidence="2000多",asset_name="姨太",targets=["2100"]))
+        model_api=self.e.ai.client.responses.create
+        model_api.side_effect=[answer(data)]
+        self.feed(1,text)
+        self.assertEqual(model_api.call_count,1)
+        self.assertEqual(json.loads(model_api.call_args.kwargs["input"]),{"message":text})
+        self.assertEqual(len(self.x.orders),1,self.e.ai.status()["logs"])
+        self.assertEqual(self.x.orders[0]["symbol"],"ETHUSDT")
+        plan=self.e.book.read("11")["plans"][0]
+        self.assertEqual(plan["ai_alias"],"姨太")
+        with self.assertRaises(Blocked):
+            swing_policy.fields(plan,swing_policy.policy(dict(CFG,plain_market=True)))
+
+    def test_ai_asset_must_be_present_unambiguous_and_consistent(self):
+        text=BPLAN.replace("ETH","姨太")
+        data=arguments(text,**BASE,evidence="2000市价多",asset_name="姨太")
+        for raw,name in [("姨太","柚子"),("姨太",None),("","姨太"),("","损失"),("","小波段"),
+                         ("这个币","这个币"),("姨太、柚子","姨太"),("柚子和姨太","姨太"),
+                         ("姨太 BTC","姨太"),("姨太 ETH","姨太"),("大饼","大饼"),
+                         ("二饼 BTC","二饼"),("BTC","BTC"),("","我开了")]:
+            with self.subTest(raw=raw,name=name),self.assertRaises(Blocked):
+                swing_ai.validate(dict(data,asset_name=name),text.replace("姨太",raw))
+        for name,coin in (("大饼","BTCUSDT"),("二饼","ETHUSDT"),("ETH","ETHUSDT")):
+            parsed=swing_ai.validate(dict(data,asset_name=name,symbol=coin),text.replace("姨太",name))
+            self.assertEqual(parsed["symbol"],coin)
+            self.assertNotIn("ai_alias",parsed)
+
+    def test_plain_market_uses_risk_not_publishers_size_and_splits_targets(self):
+        self.arm(plain_market=True)
+        text=("二饼\n2000多\n损带1960\n目标2050-2100\n损失控制在总仓位的 0.8%以内（以损定仓）\n\n"
+              "🔵单子遵循【以损定仓】去做，不是固定仓位\n🔵 严格执行止损，不扛单、不随意扩大仓位\n"
+              "🔵上述内容仅供参考，不作为投资建议\n我开了300\n@所有人")
+        data=arguments(text,**dict(BASE,method=None,evidence="2000多",risk="0.8",targets=["2050","2100"]))
+        self.e.ai.client.responses.create.side_effect=[answer(data)]
+        self.feed(1,text)
+        self.assertEqual(len(self.x.orders),1,self.e.ai.status()["logs"])
+        order=self.x.orders[0]
+        self.assertEqual((order["symbol"],order["order_type"],order["side"]),("ETHUSDT","Market","Buy"))
+        self.assertEqual(D(order["qty"]),D("0.20"))
+        self.assertEqual(self.app.status()["swing"]["plans"][0]["entry_type"],"MARKET")
+        self.advance()
+        self.assertEqual({o["trigger_price"]:D(o["qty"]) for o in self.x.stops},
+                         {"1960":D("0.20"),"2050":D("0.10"),"2100":D("0.10")})
+
+    def test_plain_short_checks_price_and_does_not_enable_near(self):
+        self.arm(plain_market=True)
+        text="ETH 2000 做空，止损2040，目标1900，损本金1.2%"
+        data=arguments(text,**dict(BASE,method=None,direction="SHORT",evidence="2000 做空",
+                                   stop="2040",targets=["1900"]))
+        self.e.ai.client.responses.create.side_effect=[
+            answer(dict(data,near=True,evidence="2000附近做空")),answer(data),answer(data)]
+        self.feed(1,text.replace("2000 ","2000附近"))
+        self.assertFalse(self.x.orders)
+        self.x.price="1989.99"
+        self.feed(2,text)
+        self.assertFalse(self.x.orders)
+        self.x.price="1990"
+        self.feed(3,text)
+        self.assertEqual(len(self.x.orders),1,self.e.ai.status()["logs"])
+        self.assertEqual(self.x.orders[0]["side"],"Sell")
+        self.assertEqual(self.x.orders[0]["order_type"],"Market")
+
+    def test_plain_market_preserves_explicit_limit(self):
+        self.arm(plain_market=True,near_market=True)
+        self.feed(1,SINGLE.replace("2000市价","1990附近挂"))
+        self.assertEqual(len(self.x.orders),1)
+        self.assertEqual(self.x.orders[0]["order_type"],"Limit")
+        self.assertEqual(self.x.orders[0]["price"],"1990")
+
+    def test_plain_requires_separate_grant_and_locally_verified_price_phrase(self):
+        text=BPLAN.replace("市价","")
+        data=arguments(text,**dict(BASE,method=None,evidence="2000多"))
+        plan=dict(swing_ai.validate(data,text),author=AUTH,issues=[],origin="ai")
+        old=swing_policy.policy(dict(CFG,near_market=True))
+        self.assertNotIn("plain_market",old)
+        self.assertEqual(swing_policy.policy(dict(old,plain_market=False)),old)
+        with self.assertRaises(Blocked):
+            swing_policy.policy(dict(old,plain_market="false"))
+        with self.assertRaises(Blocked):
+            swing_policy.fields(plan,old)
+        rules=swing_policy.policy(dict(old,plain_market=True))
+        for change in (dict(origin="legacy"),dict(plain_entry=False),dict(author="user:33")):
+            with self.assertRaises(Blocked):
+                swing_policy.fields(dict(plan,**change),rules)
+        for change in (dict(method="MARKET"),dict(near=True),dict(evidence="多"),dict(execution="wait"),
+                       dict(qualifier="等确认"),dict(risk=None),dict(symbol=None),dict(targets=[]),
+                       dict(stop=None),dict(entry=None),dict(plain_entry=True)):
+            with self.subTest(change=change),self.assertRaises(Blocked):
+                parsed=swing_ai.validate(dict(data,**change),text)
+                swing_policy.fields(dict(parsed,author=AUTH,issues=[],origin="ai"),rules)
+        for msg in (text.replace("ETH",""), text.split("损失控制")[0],
+                    *(text.replace("2000多",prefix+"2000多") for prefix in
+                      ("挂单","委托","附近","到","回踩","突破","已开","条件单","市价")),
+                    *(text+"\n"+note for note in ("不要跟","等确认","仅供参考","我开了300，等确认",
+                      "我开了300\n我开了200","我开了300%","我开了300\n先不要操作","还有300","我开了300再补"))):
+            with self.subTest(msg=msg),self.assertRaises(Blocked):
+                parsed=swing_ai.validate(data,msg)
+                swing_policy.fields(dict(parsed,author=AUTH,issues=[],origin="ai"),rules)
+
     def test_near_market_standalone_detail_and_repeat_checks(self):
         self.arm(near_market=True)
         text=BPLAN.replace("市价","附近")

@@ -45,11 +45,11 @@
 <div id="lossOption" hidden>
 <label class="check"><input type="checkbox" id="fixedLoss">按止损金额计算开仓数量</label>
 <div id="lossSettings" hidden>
-<label>单笔止损预算（USDT）<input id="lossUSDT" inputmode="decimal" autocomplete="off" placeholder="填写允许的预计亏损金额"></label>
+<label>基础止损预算（USDT）<input id="lossUSDT" inputmode="decimal" autocomplete="off" placeholder="填写 1 倍时的预计亏损金额"></label>
 <p>仅开首仓。用止损预算除以入场价与止损价的价差，按合约步长向下取整。忽略原文仓位比例和补仓价。预算不含手续费和滑点，实际损失可能更高。</p>
 </div></div>
 <div id="signalSizeOption" hidden><label class="check"><input type="checkbox" id="signalSize">使用原文仓位比例，不另设每笔比例上限</label></div>
-<div class="pair"><label>每笔保证金上限 %<input id="percent" inputmode="decimal" placeholder="填写比例上限"></label>
+<div class="pair"><label>原文每笔仓位上限 %<input id="percent" inputmode="decimal" placeholder="填写比例上限"></label>
 <label><span id="leverageLabel">杠杆上限 ×</span><input id="leverage" inputmode="numeric" placeholder="填写倍数上限"></label></div>
 <p id="percentHint">按原文仓位比例计算，超限跳过。首仓和补仓各用一份预算，最多补一次。</p>
 <p>分仓＋全仓共用账户可用资金，亏损可能超过单笔保证金预算。只处理开启后收到且发布不超过 120 秒的新信号。</p>
@@ -65,6 +65,15 @@
 <label class="check"><input type="checkbox" id="a-reuse">允许同号同入场价的不同详细单独立开仓</label>
 <small>同号有多笔时须回复原单。相同交易参数仍受 24 小时防重复限制。</small>
 <p id="entryDefaults"></p>
+<div class="multiplier" id="a-multiplier" hidden>
+<div class="title"><strong>A 群跟单倍率</strong><span id="a-multiplier-state" aria-live="polite"></span></div>
+<div class="multiplier-buttons" role="group" aria-label="A 群跟单倍率">
+<button id="a-multiplier-1">1×</button><button id="a-multiplier-2">2×</button><button id="a-multiplier-3">3×</button><button id="a-multiplier-4">4×</button><button id="a-multiplier-5">5×</button>
+</div>
+<p id="a-multiplier-example"></p>
+<small id="a-multiplier-note"></small>
+<button id="a-multiplier-apply" class="live" hidden disabled>应用到后续新单</button>
+</div>
 <label class="check"><input type="checkbox" id="trust">我接受上述群消息触发真实资金交易的风险</label>
 <input id="confirm" aria-label="确认实盘跟单" placeholder="输入「确认实盘跟单」"><button class="live" id="arm" disabled>开启 A 群自动实盘</button>
 <button id="stop-a">停止 A 群</button>
@@ -73,14 +82,14 @@
 <p id="swing-summary"></p>
 <p id="b-scope"></p>
 <button id="resolve-b" hidden>核对并解除 B 群授权告警</button>
-<p>按钱包本金 × 原文亏损比例控制整条策略的计划损失。首仓和补仓共用一份风险预算。单档按合约步长向下取整，多档还须确保可对半退出。亏损仍可能受滑点和手续费影响。</p>
+<p>按钱包本金 × 原文亏损比例<span id="b-multiplier-formula" hidden> × 跟单倍率</span>控制整条策略的计划损失。首仓和补仓共用一份风险预算。单档按合约步长向下取整，多档还须确保可对半退出。亏损仍可能受滑点和手续费影响。</p>
 <p>单档止盈按目标价全平。两档或三档时，倒数第二档止盈 50%，最后一档退出余仓。三档时的第一档仅供查看。确认减半成交后，在线服务将余仓止损移到实际均价附近，按价格步长向盈利侧取整，不计费用。短时采集断线不影响已授权保护。重启后仅恢复归属和保护均核实的正常自动仓位。</p>
 <details><summary>查看或修改 B 群规则</summary>
 <label>授权发布者<select id="sender"></select></label>
 <label>合约杠杆预设（可留空）<input id="b-lev" placeholder="例如 BTCUSDT=200,LTCUSDT=75"></label>
 <small>首仓核对交易所同方向的空仓设置和本群合约预设。已知设置冲突时跳过。程序不借用其他分仓的杠杆，也不修改交易所设置。</small>
-<div class="pair"><label>单笔风险上限 USDT<input id="b-loss" placeholder="按信号"></label>
-<label>总风险上限 USDT<input id="b-total" placeholder="可用余额"></label></div>
+<div class="pair"><label>单笔风险上限 USDT<input id="b-loss" placeholder="留空不设"></label>
+<label>总风险上限 USDT<input id="b-total" placeholder="留空不设"></label></div>
 <label>风险预算内费用滑点预留 %<input id="b-buffer" value="0"></label>
 <div class="pair"><label>B 群策略数（留空不限）<input id="b-count" inputmode="numeric" placeholder="不限"></label>
 <label>每合约策略数（留空不限）<input id="b-symbol" inputmode="numeric" placeholder="不限"></label></div>
@@ -89,7 +98,12 @@
 <small>开仓只使用单条完整参数，预告不参与。市价开仓时可成交报价或最新价向不利方向偏离参考价超过 0.5% 就跳过。</small>
 <label class="check"><input type="checkbox" id="b-near" checked>附近挂单按原文参考价</label>
 <label class="check"><input type="checkbox" id="b-near-market">完整参数单只写「附近多／空」且未写委托方式时按市价开仓</label>
-<label class="check"><input type="checkbox" id="b-add" checked>详细单写明等量补仓和价格时，首仓全部成交并核实保护后提前挂一次计划限价单，无需再次确认</label>
+<label class="check"><input type="checkbox" id="b-plain-market">完整参数单只写「价格＋多／空」且未写委托方式时按市价开仓，仍须明确币种与亏损比例</label>
+<label class="check"><input type="checkbox" id="b-ai-aliases">允许 AI 将完整开仓单里未收录的中文币名或别称对应到合约。AI 可能认错币种</label>
+<label class="check"><input type="checkbox" id="b-disclaimer-plan">含「上述内容仅供参考，不做为投资建议」或「上述内容仅供参考，不作为投资建议」时，Python 直接判定为开仓策略，AI 只提取参数</label>
+<small>标记优先于「不要跟」「等确认」「此单已平」等说明。参数完整的转述或已结束策略也可能开新仓。未写委托方式时按市价开仓，不利偏离超过 0.5% 时按原参考价挂限价单。</small>
+<label class="check"><input type="checkbox" id="b-add" checked>启用等量补仓和双价分批入场。首仓全部成交并核实保护后，在原分仓挂一次第二档。</label>
+<small>“1750/1730 分批多”按原规则在第一档入场，第二档直接挂 1730 普通限价单。明确写等量补仓时仍用计划限价单。两档币数相同，共用整单止损预算。</small>
 <label class="check"><input type="checkbox" id="b-by-coin" checked>允许无回复但能唯一关联原单的币种跟进</label>
 <button id="swing-config">保存 B 群规则</button>
 </details>
@@ -99,7 +113,16 @@
 <label class="check"><input id="b-estimate-at-max" type="checkbox" checked autocomplete="off" aria-describedby="b-margin-hint">按合约和风险档位允许的最高杠杆估算保证金</label>
 <small id="b-margin-hint">适用于 B 群所有合约的首仓。先按止损风险计算币数，再估算首仓和计划补仓所需保证金。已知杠杆较低时还会按该倍数检查资金。杠杆未知时也可能真实开仓，实际占用可能更高。程序不修改交易所杠杆，成交后核实本仓设置。取消勾选启用严格模式，杠杆未知时跳过。</small>
 </div>
-<label class="check"><input id="b-trust" type="checkbox">确认已保存的 B 群规则，若启用等量补仓将自动提前挂计划限价单。同意将指定发布者的实时文字（可能含闲聊）发给 CloudUV 解析，接受真实资金交易及重启恢复风险</label>
+<div class="multiplier" id="b-multiplier" hidden>
+<div class="title"><strong>B 群跟单倍率</strong><span id="b-multiplier-state" aria-live="polite"></span></div>
+<div class="multiplier-buttons" role="group" aria-label="B 群跟单倍率">
+<button id="b-multiplier-1">1×</button><button id="b-multiplier-2">2×</button><button id="b-multiplier-3">3×</button><button id="b-multiplier-4">4×</button><button id="b-multiplier-5">5×</button>
+</div>
+<p id="b-multiplier-example"></p>
+<small id="b-multiplier-note"></small>
+<button id="b-multiplier-apply" class="live" hidden disabled>应用到后续新单</button>
+</div>
+<label class="check"><input id="b-trust" type="checkbox">确认已保存的 B 群规则。启用等量补仓后，双价分批入场自动挂普通限价单，明确等量补仓自动挂计划限价单。同意将指定发布者的实时文字（可能含闲聊）发给 CloudUV 解析，接受真实资金交易及重启恢复风险</label>
 <input id="b-confirm" placeholder="输入「确认实盘跟单」" aria-label="B 群实盘确认">
 <div class="row"><button class="live" id="swing-arm" disabled>开启 B 群自动实盘</button><button id="stop-b">停止 B 群</button></div>
 </section></div>
@@ -126,7 +149,7 @@
 <div id="order-steps" class="scroll"></div></section>
 <section><div class="title"><h2>信号处理记录</h2><small>北京时间</small></div><div id="logs" class="scroll"></div></section>
 <section><div class="title"><h2>最近群消息</h2><select aria-label="消息群" id="group-view"><option value="0">A 群</option><option value="1">B 群</option></select></div><div id="messages" class="scroll"></div></section>
-<section><h2>信号演练</h2><p>B 群本地演练仅检查外发条件，CloudUV 演练可查看 AI 识别的币种和参数。两种演练均不会下单。A 群关闭跟单并连接账户后，可在本地演练中按当前设置试算。</p>
+<section><h2>信号演练</h2><p>B 群本地演练检查外发条件和开仓标记，CloudUV 演练可查看 AI 识别的币种和参数。两种演练均不会下单。A 群关闭跟单并连接账户后，可在本地演练中按当前设置试算。</p>
 <label>按该群规则演练<select id="preview-group"><option value="0">A 群</option><option value="1">B 群</option></select></label><textarea rows="6" id="text" placeholder="粘贴开仓信号或跟进指令，例如「策略一上保护」「退保」"></textarea>
 <div class="row"><button id="preview">本地演练</button><button id="ai-preview">发给 CloudUV 演练</button></div><pre id="output" hidden></pre></section>
 </div></div></div></main></body></html>

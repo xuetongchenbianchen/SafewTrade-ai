@@ -279,6 +279,9 @@ class Exchange:
         if row.get('stop_order_type')=='Stop':
             params['order_filter']='All'
         data = self._request('trade/orders',params)
+        # A new protection or resting limit can appear before its history.
+        # Leave the bounded read retry to the supervisor. Never repeat a write.
+        require(isinstance(data.get('list'),list),"分仓委托历史尚未同步")
         saved = one(data['list'],'order_id',oid)
         require(saved.get('symbol')==symbol and saved.get('position_idx')==row['position_idx']
                 and saved.get('side')==row['side'], "分仓委托回读不匹配")
@@ -463,6 +466,11 @@ class Exchange:
 UNLIMITED = "unlimited"
 
 
+def validate_multiplier(value):
+    require(type(value) is int and 1 <= value <= 5, "跟单倍率须为 1 至 5 的整数")
+    return value
+
+
 def strategy_limit(value):
     """Unlimited is distinct from invalid, zero, or missing numeric input."""
     if value == UNLIMITED:
@@ -542,8 +550,9 @@ def entry_body(symbol, long, qty, tp, sl, entry, *, limit, planned):
 
 
 def plan(fields, rules, wallet, info, risks, ticker, *, adding=False, budget=None, qty_cap=None,
-         estimate_cap=None, planned=None):
-    """Compute in base coins. A second leg uses the original wallet snapshot."""
+         estimate_cap=None, planned=None, follow_multiplier=1):
+    """Size A in coins. Stored add budgets and recheck caps are already scaled."""
+    follow_multiplier = validate_multiplier(follow_multiplier)
     f = fields
     symbol = f['contract_candidate']
     check_signal_limits(f,rules)
@@ -592,26 +601,33 @@ def plan(fields, rules, wallet, info, risks, ticker, *, adding=False, budget=Non
     legs = 2 if add else 1
     total, available = wallet
     lot = info['lot_size_filter']
-    step = positive(lot['qty_step'])
+    # Scale the sizing step with the budget to reproduce M times the rounded
+    # 1x quantity at each price. The exchange's min/max apply to the final qty.
+    lot_step = positive(lot['qty_step'])
+    step = lot_step * follow_multiplier
     def checked_qty(qty, cap=None):
         if cap is not None:
             qty = min(qty,positive(cap))
-            require(qty % step == 0, "计划数量与当前合约步进不符")
+            require(qty % lot_step == 0, "计划数量与当前合约步进不符")
+            require(qty % step == 0, "计划数量与跟单倍率不符")
         require(positive(lot['min_trading_qty']) <= qty <= positive(lot['max_trading_qty']),
                 "按预算向下取整后数量超出合约限制")
         return qty
 
     add_qty = None
+    loss_usdt = rules.get('loss_usdt')
     if fixed_loss:
         require(sl < entry < tp if long else tp < entry < sl, "开仓方向与止盈止损不符")
         # Round down in whole lots. The loss budget applies to the first entry only.
-        loss_budget = positive(rules['loss_usdt'])
+        loss_budget = positive(loss_usdt) * follow_multiplier
+        if follow_multiplier != 1:
+            loss_usdt = dec(loss_budget)
         spend = min(loss_budget,positive(estimate_cap)) if estimate_cap is not None else loss_budget
         qty = checked_qty((spend // (abs(entry - sl) * step)) * step, qty_cap)
         notional = qty * entry
         margin = notional / mult
     else:
-        margin = positive(budget) if adding else positive(total)*pct/100
+        margin = positive(budget) if adding else positive(total) * pct / 100 * follow_multiplier
         notional = margin * mult
         if add and not adding:
             add_qty=dec(checked_qty((notional/add // step)*step))
@@ -642,6 +658,7 @@ def plan(fields, rules, wallet, info, risks, ticker, *, adding=False, budget=Non
     maintenance = sum(max(price,sl)*qty for price,qty in exposure)*positive(tier['maintain_margin'])
     require(loss + maintenance < available, "全仓可用余额不足以覆盖预计止损损失和维持保证金")
     return dict(body=body, margin=dec(margin), notional=dec(notional), favorable_quote=favorable_quote,
-                loss_usdt=rules.get('loss_usdt'),
+                follow_multiplier=follow_multiplier, base_qty=dec(qty / follow_multiplier),
+                loss_usdt=loss_usdt,
                 stop_loss_estimate=dec(loss), maintenance_estimate=dec(maintenance),
                 add_qty=add_qty, leverage=mult)

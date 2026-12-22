@@ -7,11 +7,12 @@ import time
 from decimal import Decimal as D
 
 from .easicoin import (DEFAULT_LEVERAGE, Exchange, ExchangeError, Blocked, RemoteError, dec, number, positive, plan, require,
-                       check_mode, position_link, policy, check_signal_limits, UNLIMITED)
+                       check_mode, position_link, policy, check_signal_limits, UNLIMITED, validate_multiplier)
 from .source import PEER, SWING, GROUPS, private_write
 from .ledger import Portfolio, migrate, group, verify_pending
 from .entry_limits import check_entry, live_exposure, protection_qty
 from .groups import Groups
+from .multipliers import multiplier_session, multiplier_status, with_multiplier
 from . import diagnostics, swing, swing_policy
 from .targets import Targets
 from .planned_adds import PlannedAdds, ADD_TYPE
@@ -253,7 +254,7 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                         group_faults=dict(self.group_faults),
                         runs=[diagnostics.display(r,self.arm_for(group(r)),self.last_protection.get(r["id"]))
                               for r in self.runs.values()],
-                        any_live=self.live, b_pending=bool(self.swing_pending))
+                        any_live=self.live, b_pending=bool(self.swing_pending), **multiplier_status(self.armed))
 
     def connect(self, key, secret):
         with self.guard:
@@ -296,11 +297,12 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                 require(rules['percent'] is not None and positive(rules['percent'])<=positive(saved['percent']),
                         "仓位超过服务器上限")
 
-    def authorization(self, rules, account):
+    def authorization(self, rules, account, follow_multiplier=1):
         """Bind restart consent to the account, group and exact rules, without storing credentials."""
         require(self.client and self.client.key and account, "无法核实实盘授权的账户")
-        return dict(version=1, account=account, peer=PEER, rules=rules, server_rules=self.signal_rules, add_mode=ADD_TYPE,
-                    leverage=DEFAULT_LEVERAGE, key_id=hashlib.sha256(self.client.key.encode()).hexdigest())
+        grant=dict(version=1, account=account, peer=PEER, rules=rules, server_rules=self.signal_rules, add_mode=ADD_TYPE,
+                   leverage=DEFAULT_LEVERAGE, key_id=hashlib.sha256(self.client.key.encode()).hexdigest())
+        return with_multiplier(grant,follow_multiplier)
 
     def persist_live(self, authorization):
         with self.store.lock, self.db:
@@ -323,7 +325,7 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
         elif rules['percent'] is None:
             raw['sizing'] = 'signal'
         checked = policy(raw, allow_signal_size=True)
-        expected=self.authorization(checked,self.source.account_id)
+        expected=self.authorization(checked,self.source.account_id,saved.get("follow_multiplier",1))
         if "add_mode" not in saved:
             # Legacy grants never left an add working while the server was down.
             expected.pop("add_mode")
@@ -374,16 +376,24 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
             if not self.source.ready(PEER) or not self.ai.ready(PEER):
                 return
             try:
-                require(self.client is client and rules == self.resume_rules(pending), "核对期间授权信息改变")
+                require(self.client is client, "核对期间授权信息改变")
                 self.balance = dict(total=dec(total), available=dec(available), ts=int(time.time()))
                 self.arm(rules, restoring=True)
             except Exception as exc:
                 if self.pending_resume is pending:
                     self.fail_group(PEER,"A 群恢复核验失败 · "+reason(exc))
 
-    def arm(self, rules, *, restoring=False):
+    def arm(self, rules, *, restoring=False, follow_multiplier=1):
         with self.guard:
             require(restoring == (self.pending_resume is not None), "正在自动恢复，请先停止跟单")
+            add_mode=ADD_TYPE
+            if restoring:
+                require(validate_multiplier(follow_multiplier)==1 and rules==self.resume_rules(self.pending_resume),
+                        "A 群恢复授权不一致")
+                saved=json.loads(self.pending_resume)
+                follow_multiplier=saved.get("follow_multiplier",1)
+                add_mode=saved.get("add_mode")
+            multiplier=multiplier_session(follow_multiplier)
             self.check_rules(rules)
             require(DEFAULT_LEVERAGE <= rules['leverage'], "默认杠杆超过跟单上限")
             if rules['percent'] is None and 'loss_usdt' not in rules:
@@ -397,10 +407,10 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
             require(self.ai.ready(PEER), "请先配置并启用 AI，确认分析线程正常")
             account = self.source.account_id
             if not restoring:
-                self.persist_live(self.authorization(rules,account))
+                self.persist_live(self.authorization(rules,account,follow_multiplier))
             # A restored session must never inherit a previous signal cursor or timestamp.
             self.armed = dict(since=time.time(), cursor=self.maxseq(), rules=rules, account=account,
-                              add_mode=json.loads(self.pending_resume).get("add_mode") if restoring else ADD_TYPE,
+                              add_mode=add_mode, **multiplier,
                               key_id=hashlib.sha256(self.client.key.encode()).hexdigest())
             self.pending_resume = None
             self.resume_note = ""
@@ -638,6 +648,7 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
         require(self.record(event,f,"检查中","正在核对账户及行情"),"重复消息已被处理")
         run=dict(id=identity(event),event=swing.source(event),sources=sources,
                  fields=f,ai_plan=ai_plan,original_rules=arm["rules"],filled="0",leg=1,
+                 follow_multiplier=validate_multiplier(ai_plan.get("follow_multiplier",1)),
                  can_add=bool(f["add_entry"]) and 'loss_usdt' not in arm['rules'] and arm.get("add_mode")==ADD_TYPE)
         if run["can_add"]:
             run["add_mode"]=ADD_TYPE
@@ -651,7 +662,9 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                 self.save(dict(run,body=ai_plan["body"]),"拦截",reason(exc),done=True)
             raise
 
-    def prepare(self, f, rules, *, run=None, qty_cap=None, estimate_cap=None):
+    def prepare(self, f, rules, *, run=None, qty_cap=None, estimate_cap=None, keep_reference_limit=False,
+                follow_multiplier=1):
+        follow_multiplier=validate_multiplier(follow_multiplier)
         symbol=f["contract_candidate"]
         if not f.get("swing"):
             self.check_rules(rules)
@@ -678,10 +691,12 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                                                 estimate_at_max=active.get("estimate_at_max") is True)
             order=swing_policy.size(f,checked,wallet,info,risks,ticker,run=run,qty_cap=qty_cap,
                                     planned=ADD_TYPE if run else None,
-                                    estimate_cap=estimate_cap)
+                                    keep_reference_limit=keep_reference_limit,
+                                    estimate_cap=estimate_cap,follow_multiplier=follow_multiplier)
         else:
             order=plan(f,rules,wallet,info,risks,ticker,adding=bool(run),planned=ADD_TYPE if run else None,
-                       budget=run and run["margin"],qty_cap=qty_cap,estimate_cap=estimate_cap)
+                       budget=run and run["margin"],qty_cap=qty_cap,estimate_cap=estimate_cap,
+                       follow_multiplier=follow_multiplier)
         if 'loss_usdt' in rules and self.signal_rules and self.signal_rules['percent'] is not None:
             require(positive(order['notional'])*100<=positive(wallet[0])*positive(self.signal_rules['percent'])*order['leverage'],
                     "按止损金额计算的保证金超过服务器上限")
@@ -691,15 +706,16 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                     adding=bool(run),total_loss=cap,other_symbols=symbols)
         return order
 
-    def estimate(self, fields, rules):
+    def estimate(self, fields, rules, *, follow_multiplier=1):
         """Read-only quote. No live strategy or exchange write."""
         require(not self.live and not self.account_problem, "实盘运行或账户有待核对项，暂停试算")
-        order = self.prepare(fields,rules)
-        result = dict(首仓币数=order['body']['qty'],每笔保证金USDT=order['margin'],
+        order = self.prepare(fields,rules,follow_multiplier=follow_multiplier)
+        result = dict(跟单倍率=follow_multiplier,基础首仓币数=order['base_qty'],
+                      首仓币数=order['body']['qty'],每笔保证金USDT=order['margin'],
                       账户设置假定=f"分仓＋全仓 {order['leverage']} 倍，"+("已核对交易所合约敞口" if "existing" in order else "首仓前不查询持仓"),
                       预计维持保证金USDT=order['maintenance_estimate'])
         if 'loss_usdt' in rules:
-            result.update(止损预算USDT=rules['loss_usdt'], 预计止损损失USDT=order['stop_loss_estimate'],
+            result.update(止损预算USDT=order['loss_usdt'], 预计止损损失USDT=order['stop_loss_estimate'],
                           补仓="不补仓")
         else:
             result.update(预计补仓币数=order['add_qty'], 预计止损损失USDT含计划补仓=order['stop_loss_estimate'])
@@ -716,12 +732,16 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
         # An add follows the final submitted first-leg plan, not an earlier
         # quote that may have allowed more coins.
         initial = run.get("budget_plan") or run["ai_plan"]
+        multiplier=validate_multiplier(initial.get("follow_multiplier",1))
+        require(multiplier==validate_multiplier(run.get("follow_multiplier",1)), "策略跟单倍率与原计划不符")
         qty_cap = initial['add_qty'] if adding else initial['body']['qty']
         estimate_cap=positive(initial["stop_loss_estimate"])
         if adding and not f.get("swing"):
             estimate_cap=positive(qty_cap)*abs(positive(f["add_entry"])-positive(f["stop_loss"]))
         order = self.prepare(f, arm["rules"], run=run if adding else None,
-                             qty_cap=qty_cap,estimate_cap=estimate_cap)
+                             qty_cap=qty_cap,estimate_cap=estimate_cap,follow_multiplier=multiplier,
+                             keep_reference_limit=not adding and initial.get("reference_limit") is True)
+        require(order["follow_multiplier"]==multiplier,"复查时跟单倍率发生变化")
         fixed_loss = 'loss_usdt' in arm['rules'] or f.get("swing")
         budget_key = 'loss_usdt' if fixed_loss else 'margin'
         same_budget=number(order[budget_key])==number(initial[budget_key])
@@ -756,6 +776,14 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                 qty = order['body']['qty']
                 require(positive(qty)<=positive(qty_cap),"超过计划首仓数量")
                 expected = dict(expected,qty=qty)
+                if order.get("reference_limit") is True:
+                    # The second quote can cross the threshold. Only this one
+                    # transition is allowed; compare every other field as usual.
+                    require(f.get("swing") and f.get("disclaimer_plan") is True
+                            and arm["rules"].get("disclaimer_plan") is True
+                            and f["entry_type"]=="MARKET","未授权按参考价转限价")
+                    expected.update(order_type="Limit",time_in_force="GoodTillCancel",
+                                    price=dec(positive(f["reference_entry"])))
                 if f.get("swing") and expected_add is not None:
                     require(positive(expected_add)==positive(qty_cap),"原补仓数量与首仓不符")
                     expected_add=qty
@@ -776,15 +804,18 @@ class Engine(Portfolio,Groups,Targets,PlannedAdds,ToolActions,Trial):
                 raise
             except Blocked as exc:
                 raise RemoteError("补仓前保护复查失败，请核对交易所") from exc
-            # The exchange infers trigger direction from LastPrice at placement.
-            # Protection and position reads can take long enough to cross it.
+            # The market can cross the second price during the protection reads.
             latest = x.ticker(symbol)
             last = positive(latest["last_price"])
-            trigger = positive(body["trigger_price"])
+            level = positive(body["price"] if f.get("dual_entry") else body["trigger_price"])
             target = positive(order.get("first_tp") or body["take_profit"])
             require(latest.get("symbol")==symbol and
-                    (trigger < last < target if body["side"]=="Buy" else target < last < trigger),
+                    (level < last < target if body["side"]=="Buy" else target < last < level),
                     "提交前行情已触及补仓价或止盈价，禁止追单")
+            if f.get("dual_entry"):
+                bid,ask=positive(latest.get("bid_price")),positive(latest.get("ask_price"))
+                require(bid<=ask and (level<ask<target if body["side"]=="Buy" else target<bid<level),
+                        "第二档限价已可成交或报价异常，禁止追单")
         body["order_link_id"] = "sw" + run["id"] + str(run["leg"])
         if not adding:
             run["budget_plan"]=order

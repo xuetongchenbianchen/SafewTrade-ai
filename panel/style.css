@@ -24,3 +24,10 @@ details{margin:14px 0}
 
 #quality{white-space:pre-line;font-size:13px}
 #probe-result{white-space:pre-wrap;overflow-wrap:anywhere}
+.multiplier{margin:16px 0;padding:12px;border:1px solid #d6e5e6;background:#f8fbfc;border-radius:10px}
+.multiplier .title{margin-bottom:10px;gap:6px;flex-wrap:wrap}
+.multiplier-buttons{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+.multiplier-buttons button{padding:9px 0;font-variant-numeric:tabular-nums}
+.multiplier-buttons button[aria-pressed=true]{background:#126959;border-color:#126959;color:#fff}
+.multiplier p{margin:10px 0 4px;color:#1c3643;font-size:13px}
+.multiplier .live{margin-top:10px}

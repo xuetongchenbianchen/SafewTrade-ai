@@ -26,7 +26,7 @@ LABEL = {"strategy": dict(type=["string", "null"], pattern="^[0-9]{1,6}$",
                           description="仅取本条原文策略号。策略二填字符串 2，未写填 null。")}
 ENTRY = dict(
     symbol=dict(type="string", pattern="^[A-Z][A-Z0-9]{0,19}USDT$",
-                description="原文币种对应的 USDT 合约，ETH、ETH/USDT 均填 ETHUSDT。"),
+                description="按本条原文填写 USDT 合约。BTC、BTC/USDT 或 BTCUSDT 填 BTCUSDT，ETH、ETH/USDT 或 ETHUSDT 填 ETHUSDT。"),
     direction=dict(type="string", enum=["LONG", "SHORT"], description="开多 LONG，开空 SHORT。"),
     reference_entry=numeric_text("市价单的原文参考价或限价单的精确委托价，不用实时行情代填。"),
     add_entry=numeric_text("明确写出的单个补仓价，未写填 null。", optional=True),
@@ -62,6 +62,7 @@ PROMPT = """你是中文合约交易指令解析器。只返回一个工具调�
 成交币数、买卖方向映射、仓位索引、交易所单号和请求签名由本地程序负责。
 
 明确开仓须同时具备币种、入场价、开仓方式、方向、止盈价、止损价和单笔仓位比例。
+只取本条开仓原文中的唯一币种，不根据价格或已有策略推断。缺少币种或同时出现 BTC 和 ETH 时选 review。
 杠杆按原文返回整数。完全没写杠杆时 leverage 填 null，禁止补填默认值。杠杆残缺、冲突或重复选 review。
 字段可换行、换序。按字段含义提取原文数字，保留小数位，不推算、不修正、不互换。
 “ETH2000市价多”是 ETH、参考价 2000。末尾单纯的“严格带止损”“注意风险”“辛苦大家”不改变参数。
@@ -72,6 +73,8 @@ PROMPT = """你是中文合约交易指令解析器。只返回一个工具调�
 策略号可位于任意字段之间，一至九转成数字字符串。未给出策略号或补仓价时对应字段填 null。
 例：“策略一 ETH 2000附近市价做多 止损放在1980 止盈看2050 仓位0.5% 杠杆5倍”
 选 open_market，ETHUSDT、LONG，参考价2000、止损1980、止盈2050、仓位0.5、杠杆5、策略1。
+例：“BTCUSDT 50000挂单空 止盈48000 止损51000 每笔仓位1% 杠杆200倍”
+选 open_limit，BTCUSDT、SHORT，参考价50000、止损51000、止盈48000、仓位1、杠杆200、策略号为空。
 
 上保护、上个保护、出量了上个保护、策略二依旧上保护、保护带一下、退保、推保、保本止损、
 止损移到开仓价均为 breakeven_stop。即使没有活动策略也只识别意图，执行器核验关联和均价。

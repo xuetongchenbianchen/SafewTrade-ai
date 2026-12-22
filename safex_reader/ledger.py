@@ -44,29 +44,69 @@ def triggered_plan(plan,row):
     parent=row.get("_plan_parent_id")
     if not parent:
         return plan
-    require(parent!=row.get("order_id") and plan.get("order_id") in (None,parent,row.get("order_id"))
+    require(plan["body"].get("stop_order_type")=="Stop" and
+            parent!=row.get("order_id") and plan.get("order_id") in (None,parent,row.get("order_id"))
             and plan.get("parent_id",parent)==parent,"触发前后委托号不符")
     return dict(plan,parent_id=parent,order_id=row["order_id"])
 
 
+def verify_second_limit(run,b):
+    """A B dual entry has a single ordinary order, with no conditional parent."""
+    require(group(run)==SWING and run["fields"].get("dual_entry") is True
+            and b.get("order_link_id")=="sw"+run["id"]+"2" and b.get("reduce_only",False) is False
+            and b.get("order_type")=="Limit" and b.get("time_in_force")=="GoodTillCancel"
+            and not any(k in b for k in ("trigger_price","trigger_by","trigger_direction","stop_order_type"))
+            and positive(b.get("price"))==positive(run["fields"]["add_entry"])
+            and positive(b.get("qty"))==positive(run["budget_plan"]["add_qty"])
+            and all(b.get(k)==run["budget_plan"]["body"][k] for k in
+                    ("symbol","side","position_idx","take_profit","stop_loss","tp_trigger_by","sl_trigger_by")),
+            "第二档限价单与原分仓计划不符")
+
+
 def verify_add_order(run,row):
-    """Match a conditional add or its triggered order to the original split."""
+    """Match an ordinary limit, a conditional add or its child to the original split."""
     plan=run["add_plan"]
     b=plan["body"]
     pz=position_link(run.get("pz_link_id"))
     require(b.get("pz_link_id")==pz and order_link(b.get("order_link_id"))
             and all(b.get(k)==run["body"][k] for k in ("symbol","position_idx","side"))
-            and b.get("stop_order_type")=="Stop" and b.get("trigger_by")=="LastPrice"
             and b.get("order_type") in ("Limit","Market") and b.get("reduce_only",False) is False,
             "补仓计划与原分仓或触发条件不符")
-    trigger=positive(b.get("trigger_price"))
-    if b["order_type"]=="Limit":
-        require(positive(b.get("price"))==trigger,"补仓限价与触发价不符")
     require(row and row.get("pz_link_id")==pz and type(row.get("position_idx")) is int
             and isinstance(row.get("order_id"),str) and row["order_id"].strip()==row["order_id"],
             "补仓计划回读缺少有效委托号或分仓归属")
     verify_pending(dict(run,body=b,order_id=plan.get("order_id")),row)
     state=row.get("order_status")
+    if run.get("fields",{}).get("dual_entry"):
+        verify_second_limit(run,b)
+        require(not plan.get("parent_id") and not row.get("_plan_parent_id")
+                and state in ("New","Created","PartiallyFilled","PendingCancel","Cancelled","Rejected","Filled")
+                and positive(row.get("price"))==positive(b["price"])
+                and row.get("stop_order_type") in (None,"","UNKNOWN")
+                and row.get("trigger_by") in (None,"","UNKNOWN")
+                and row.get("trigger_direction") in (None,"","UNKNOWN",0,"0")
+                and not number(row.get("trigger_price") or "0"),"第二档限价单回读不符")
+    else:
+        _verify_conditional(plan,row,state)
+    qty=positive(b["qty"])
+    filled=number(row.get("cum_exec_qty"))
+    require(0<=number(plan.get("max_exec_qty",0))<=filled<=qty,"补仓累计成交异常或回退")
+    require(state in ADD_TERMINAL or state in ADD_PENDING,"补仓计划状态未知")
+    require((state!="Filled" or filled==qty) and (state!="PartiallyFilled" or 0<filled<qty)
+            and (state not in ("Untriggered","Rejected","Deactivated") or not filled),
+            "补仓计划成交状态与数量不符")
+    if state=="Untriggered":
+        remaining(row)
+    return row
+
+
+def _verify_conditional(plan,row,state):
+    b=plan["body"]
+    require(b.get("stop_order_type")=="Stop" and b.get("trigger_by")=="LastPrice",
+            "补仓计划与原分仓或触发条件不符")
+    trigger=positive(b.get("trigger_price"))
+    if b["order_type"]=="Limit":
+        require(positive(b.get("price"))==trigger,"补仓限价与触发价不符")
     # Triggered orders and historical records may omit conditional fields.
     # Before triggering, absence cannot establish a live conditional order.
     waiting=state=="Untriggered"
@@ -86,16 +126,6 @@ def verify_add_order(run,row):
     if echoed("trigger_direction"):
         require(str(row["trigger_direction"])==("2" if b["side"]=="Buy" else "1"),
                 "补仓计划触发方向不符")
-    qty=positive(b["qty"])
-    filled=number(row.get("cum_exec_qty"))
-    require(0<=number(plan.get("max_exec_qty",0))<=filled<=qty,"补仓累计成交异常或回退")
-    require(state in ADD_TERMINAL or state in ADD_PENDING,"补仓计划状态未知")
-    require((state!="Filled" or filled==qty) and (state!="PartiallyFilled" or 0<filled<qty)
-            and (state not in ("Untriggered","Rejected","Deactivated") or not filled),
-            "补仓计划成交状态与数量不符")
-    if waiting:
-        remaining(row)
-    return row
 
 
 # Descriptions on the public status path come exclusively from local labels.
@@ -112,6 +142,7 @@ STEP_NOTES = {
 }
 
 STEP_MARKERS = (
+    "第二档限价单已挂，等待成交",
     *ADD_PENDING.values(), "已记录补仓计划，等待回执", "补仓回执未知", "补仓计划已提交",
     "未挂计划，已停补", "补仓终态待核实", "正在撤销补仓计划", "撤补仓回执未知",
     "补仓计划已结束，无成交", "计划补仓成交", "补仓计划暂未查到", "补仓计划回读超时",

@@ -37,8 +37,8 @@ function showRules(e,ai){
   const allowSignal=!!(ai.enabled&&saved&&saved.percent===null&&!saved.loss_usdt);
   show('savedRules',!!saved);
   if(saved){
-    const sizing=saved.loss_usdt?'单笔止损预算上限 '+saved.loss_usdt+' USDT':
-      saved.percent===null?'仓位按信号原文':'每笔最多 '+saved.percent+'%';
+    const sizing=saved.loss_usdt?'基础止损预算上限 '+saved.loss_usdt+' USDT':
+      saved.percent===null?'仓位按信号原文':'原文每笔最多 '+saved.percent+'%';
     text('savedRules','服务器规则 · '+saved.symbols.join(', ')+' · 最高 '+saved.leverage+' 倍 · '+sizing);
   }
   const key=JSON.stringify([e.armed,active,allowSignal]);
@@ -75,6 +75,86 @@ function notify(msg,error=false){
   show('result',true);
   timer=setTimeout(()=>show('result',false),error ? 12000 : 5000);
 }
+// Values here are for display only. The server sizes and rounds the actual orders.
+const scaled=(value,n)=>(Number(value)*n).toLocaleString('zh-CN',{useGrouping:false,maximumFractionDigits:12});
+function multiplierExample(group,n){
+  if(group==='b'){
+    const limits=current.swing.config;
+    return '示例 · 原文定损 0.8% → 整单止损预算 '+scaled(0.8,n)+'%。如有等量补仓，两笔都按 '+n+'× 计算，共用这份预算。'+
+      (limits?.loss_cap||limits?.total_loss?'已设的风险上限仍生效。':'');
+  }
+  if($('fixedLoss').checked){
+    const input=$('lossUSDT').value.trim();
+    const base=/^\d+(\.\d+)?$/.test(input)&&Number(input)>0?input:'10';
+    return (base===input?'':'示例 · ')+'基础止损预算 '+base+' → '+scaled(base,n)+' USDT。仅开首仓。';
+  }
+  return '示例 · 原文每笔仓位 1% → 每笔保证金 '+n+'%。如有补仓，两笔合计 '+(2*n)+'%。';
+}
+function multiplierControl(group,arm,clearConsent){
+  const name=group.toUpperCase()+' 群', id=group+'-multiplier', apply=id+'-apply';
+  const choices=[1,2,3,4,5];
+  let key, actual, selected, revision, account, peer, armed, pending, offline;
+  function render(){
+    if(!key)return;
+    const busy=[arm,apply,'stop','stop-'+group,'pause'].some(action=>$(action).dataset.busy);
+    const locked=offline||busy||pending;
+    const state=offline?'状态待核对':pending?'等待恢复':armed?'生效 '+actual+'×':'未开启';
+    text(id+'-state',pending?state:state+' · 已选 '+selected+'×');
+    for(const n of choices){
+      const button=$(id+'-'+n);
+      button.ariaPressed=String(!pending&&n===selected);
+      button.disabled=locked;
+    }
+    show(id+'-example',!pending);
+    text(id+'-example',multiplierExample(group,selected));
+    text(id+'-note',offline?'请等待连接恢复。':busy?'正在提交，请稍候。':pending?'授权恢复后才能核对和调整倍率。':
+      armed?(selected!==actual?'尚未应用。':'')+'只影响后续收到的新信号，已有策略及其补仓沿用原倍率。':
+      '开启实盘时生效。跟单倍率不改变交易所杠杆。');
+    show(apply,armed);
+    $(apply).disabled=locked||!armed||selected===actual;
+    if(locked)$(arm).disabled=true;
+  }
+  function sync(status,source,groupPeer,waiting){
+    const {follow_multiplier:n,multiplier_revision:rev}=status;
+    const supported=choices.includes(n)&&(status.armed?typeof rev==='string'&&!!rev:rev===null);
+    show(id,supported);
+    if(group==='b')show('b-multiplier-formula',supported);
+    // Bind drafts to a specific grant. A poll with the same revision must leave edits intact.
+    const next=supported?JSON.stringify([source.account,groupPeer,status.armed,waiting,n,rev]):null;
+    if(next!==key){
+      if(key&&selected!==actual&&selected!==n)notify(name+'授权状态已变化，请重新选择跟单倍率。',true);
+      if(key!==undefined)clearConsent();
+      key=next;
+      actual=selected=n;
+      revision=rev;
+      account=source.account;
+      peer=groupPeer;
+      armed=status.armed;
+      pending=waiting;
+    }
+    offline=false;
+    render();
+  }
+  for(const n of choices){
+    const button=$(id+'-'+n);
+    button.onclick=()=>{
+      if(!key||button.disabled||selected===n)return;
+      selected=n;
+      clearConsent();
+      render();
+    };
+  }
+  $(apply).onclick=()=>{
+    if(!key||$(apply).disabled)return;
+    if(!confirm('确认将'+name+'跟单倍率从 '+actual+'× 调整为 '+selected+'×？\n'+
+        multiplierExample(group,selected)+'\n仅适用于后续收到的新信号。已接收的信号、原策略和补仓保持原倍率，交易所杠杆不变。'))return;
+    return act(apply,{peer,account,follow_multiplier:selected,expected_multiplier:actual,
+      multiplier_revision:revision,confirm:'确认调整跟单倍率'},'/follow-multiplier');
+  };
+  return {sync,render,fields:()=>key?{follow_multiplier:selected}:{},disconnect(){offline=true;render();}};
+}
+const aMultiplier=multiplierControl('a','arm',()=>{$('trust').checked=false;$('confirm').value='';});
+const bMultiplier=multiplierControl('b','swing-arm',clearSwingConsent);
 async function request(path,body){
   const options={headers:{Authorization:'Bearer '+token},cache:'no-store'};
   if (body) {
@@ -157,8 +237,8 @@ async function refresh(){
     text('connect','服务器在线 · '+when(d.ts).split(' ').pop());
     document.body.classList.toggle('active',e.any_live||e.runs.some(r=>r.manual&&!r.review));
     const modes=[];
-    if(e.armed)modes.push('A 群实盘');
-    if(d.swing.armed)modes.push('B 群实盘');
+    if(e.armed)modes.push('A 群实盘'+(e.follow_multiplier?' '+e.follow_multiplier+'×':''));
+    if(d.swing.armed)modes.push('B 群实盘'+(d.swing.follow_multiplier?' '+d.swing.follow_multiplier+'×':''));
     if(e.runs.some(r=>r.manual&&!r.review))modes.push('测试仓监管中');
     if(e.resume_pending||d.swing.pending)modes.push('等待恢复');
     text('mode',modes.join(' · ')||'实盘已关闭');
@@ -171,7 +251,7 @@ async function refresh(){
       if(e.group_problems?.[g.peer])warnings.push(groupName(g.peer)+' 授权异常，暂停该群新增风险。');
     }
     if(e.armed&&e.add_mode===null&&!e.rules?.loss_usdt)warnings.push('A 群沿用旧授权，只开首仓。重新开启本群后，新信号可提前挂补仓计划。');
-    if(d.swing.armed&&d.swing.add_mode===null&&d.swing.config?.manual_add)warnings.push('B 群沿用旧授权，只开首仓。重新开启本群后，新信号可提前挂补仓计划。');
+    if(d.swing.armed&&d.swing.add_mode===null&&d.swing.config?.manual_add)warnings.push('B 群沿用旧授权，跳过双价入场，其他信号只开首仓。重新开启本群后，新信号可挂第二档。');
     if(e.recovery_count)warnings.push(e.recovery_count+' 条原策略等待逐仓核验。');
     if(e.heartbeat_age>=90)warnings.push('执行线程心跳超时，请检查服务和交易所仓单。');
     for(const r of e.runs.filter(r=>r.review&&!r.recovery_pending)){
@@ -222,6 +302,8 @@ async function refresh(){
     show('run',!!r);
     text('run',r?JSON.stringify({消息:r.event.message_id,分仓编号:r.pz_link_id,当前第几笔:r.leg,累计成交币数:r.filled,杠杆:leverageText(r,r.leverage_source),订单号:r.order_id,委托:r.body},null,2):'');
     showGroups(d);
+    aMultiplier.sync(e,s,s.peer,e.resume_pending);
+    bMultiplier.sync(d.swing,s,s.groups[1].peer,d.swing.pending);
     items('order-steps',e.steps||[],'暂无新版本的委托状态变化',(row,add)=>{
       add('small',groupName(row.peer)+' · '+when(row.ts_ms/1000)+' · #'+row.mid+' · '+(row.symbol||''));
       add('strong',row.state+' · '+row.detail);
@@ -245,8 +327,11 @@ async function refresh(){
       };
     });
   }catch(err){
+    if(seq!==serial)return;
     text('connect','连接失败');
     $('arm').disabled=$('swing-arm').disabled=true;
+    aMultiplier.disconnect();
+    bMultiplier.disconnect();
     text('alert','无法确认运行状态，请检查 SSH 隧道。断开网页不会停止服务。');show('alert',true);
   }
 }
@@ -254,6 +339,8 @@ async function act(id,body={},path=null){
   const button=$(id);
   if(button.dataset.busy)return;
   button.dataset.busy='1';
+  aMultiplier.render();
+  bMultiplier.render();
   try{
     const d=await request(path||'/'+id,body);
     if(id.includes('preview')){text('output',d.result);show('output',true);}
@@ -280,10 +367,11 @@ $('account').onclick=()=>{
   act('account',data);
 };
 $('preview').onclick=()=>{show('output',false);preview(false);};
-$('fixedLoss').onchange=$('signalSize').onchange=()=>showSizing(current.engine,current.ai);
+$('fixedLoss').onchange=$('signalSize').onchange=()=>{showSizing(current.engine,current.ai);aMultiplier.render();};
+$('lossUSDT').oninput=aMultiplier.render;
 $('stop').onclick=()=>act('stop');
 $('pause').onclick=()=>act('pause');
-$('arm').onclick=()=>act('arm',{...rules(),mode:'ai_auto',peer:current.source.peer,account:current.source.account,
+$('arm').onclick=()=>act('arm',{...rules(),...aMultiplier.fields(),mode:'ai_auto',peer:current.source.peer,account:current.source.account,
   confirm:$('confirm').value,trust_group:$('trust').checked});
 $('resolve').onclick=()=>{
   if(confirm('已在 EasiCoin 确认没有未决订单、持仓或保护单，并了解迟到订单的风险？'))act('resolve',{confirm:'已核对交易所'});
@@ -395,17 +483,18 @@ function showGroups(d){
       $('b-lev').value=Object.entries(r.leverage).map(p=>p.join('=')).join(',');
       for(const [k,n] of [['b-loss','loss_cap'],['b-total','total_loss'],['b-buffer','reserve_pct']])$(k).value=r[n]??'';
       for(const [k,n] of [['b-count','max_group'],['b-all','max_total'],['b-symbol','max_symbol']])$(k).value=countField(r[n]);
-      $('b-near').checked=r.near_limit;$('b-near-market').checked=!!r.near_market;$('b-add').checked=r.manual_add;$('b-by-coin').checked=r.symbol_actions;
+      $('b-near').checked=r.near_limit;$('b-near-market').checked=!!r.near_market;$('b-plain-market').checked=!!r.plain_market;
+      $('b-ai-aliases').checked=!!r.ai_aliases;$('b-disclaimer-plan').checked=!!r.disclaimer_plan;$('b-add').checked=r.manual_add;$('b-by-coin').checked=r.symbol_actions;
     }
     show('b-configured',!!r);
-    if(r)text('b-configured',JSON.stringify({发布者:r.sender,本金:r.capital||'钱包余额',杠杆:r.leverage,单笔风险上限:r.loss_cap||'按原文',账户总风险上限:r.total_loss||'可用余额',预留百分比:r.reserve_pct,账户并发:countLabel(r.max_total),群并发:countLabel(r.max_group),合约并发:countLabel(r.max_symbol),附近挂单:r.near_limit,附近多空按市价:!!r.near_market,提前挂计划限价补仓:r.manual_add,按币种跟进:r.symbol_actions},null,2));
+    if(r)text('b-configured',JSON.stringify({发布者:r.sender,本金:r.capital||'钱包余额',杠杆:r.leverage,单笔风险上限:r.loss_cap||'未设置',账户总风险上限:r.total_loss||'未设置',预留百分比:r.reserve_pct,账户并发:countLabel(r.max_total),群并发:countLabel(r.max_group),合约并发:countLabel(r.max_symbol),附近挂单:r.near_limit,附近多空按市价:!!r.near_market,价格加多空按市价:!!r.plain_market,AI识别其他中文币名:!!r.ai_aliases,免责声明标记开仓:!!r.disclaimer_plan,等量补仓及双价入场:r.manual_add,按币种跟进:r.symbol_actions},null,2));
   }
   text('draft-count','预告 '+b.drafts);
   items('swing-plans',b.plans,'尚无参数单',(p,add)=>{
-    add('strong',p.symbol+' · '+(p.direction==='LONG'?'多':'空')+' '+p.entry+' · #'+p.mid);
+    add('strong',(p.disclaimer_plan?'开仓标记 · ':'')+(p.ai_alias?'AI 将「'+p.ai_alias+'」识别为 ':'')+p.symbol+' · '+(p.direction==='LONG'?'多':'空')+' '+p.entry+' · #'+p.mid);
     add('small',when(p.ts)+' · '+p.author+(p.drafts.length?' · 预告 #'+p.drafts.join(','):''));
     add('p','群内 '+p.status+(p.reported_protection?' · 已带保护':'')+' / 本地 '+p.linked);
-    add('p',(p.method==='MARKET'?'市价':p.method==='LIMIT'?'限价':p.entry_type==='MARKET'?'附近价按规则走市价':'未明确入场方式')+' · 止损 '+p.stop+' · 风险 '+p.risk+'% · 目标 '+p.targets.join(' / ')+(p.add?' · 补仓参考 '+p.add:''));
+    add('p',(p.reference_limit?'不利偏离超过 0.5%，转原价限价单':p.method==='MARKET'?'市价':p.method==='LIMIT'?'限价':p.entry_type==='MARKET'?(p.disclaimer_plan?'按开仓标记走市价':p.near?'附近价按规则走市价':'价格加方向按规则走市价'):'未明确入场方式')+' · 止损 '+p.stop+' · 原文定损 '+p.risk+'% · 目标 '+p.targets.join(' / ')+(p.add?' · 补仓参考 '+p.add:''));
     if(p.issue)add('small',p.issue);
   });
   items('snapshots',b.summaries,'暂无汇总',(s,add)=>{
@@ -415,6 +504,20 @@ function showGroups(d){
   items('active-runs',e.runs,'',(r,add)=>{
     add('strong',groupName(r.peer)+' · '+r.body.symbol+' · #'+r.event.message_id+' · '+(r.recovery_pending?'等待重启核验':r.state));
     add('small',(r.fields?.strategy_label?'策略 '+r.fields.strategy_label+' · ':'')+(r.detail||'').replace(/^自动交易已暂停，请立即核对交易所仓位、挂单和保护 · /,'原告警 · '));
+    if(!r.manual){
+      const n=r.follow_multiplier??1, base=r.budget_plan?.base_qty??r.base_qty;
+      const sizing=['跟单 '+n+'×'];
+      if(base!=null)sizing.push('基础首仓 '+base+' 币');
+      const initial=r.budget_plan;
+      if(initial?.body?.qty)sizing.push('首仓委托 '+initial.body.qty+' 币');
+      if(initial?.add_qty&&r.add_mode)sizing.push('原计划补仓 '+initial.add_qty+' 币');
+      const risk=r.fields?.risk_percent, pct=r.fields?.position_percent_each_as_written;
+      if(risk!=null)sizing.push('原文定损 '+risk+'% → '+scaled(risk,n)+'%');
+      else if(!r.original_rules?.loss_usdt&&pct!=null)sizing.push('原文每笔仓位 '+pct+'% → '+scaled(pct,n)+'%');
+      if(initial?.loss_usdt!=null)sizing.push('止损预算 '+initial.loss_usdt+' USDT');
+      if(initial?.stop_loss_estimate!=null)sizing.push('原计划到止损估算 '+initial.stop_loss_estimate+' USDT');
+      add('small',sizing.join(' · '));
+    }
     add('p','记录数量 '+r.filled+' · 分仓 '+(r.pz_link_id||'待回读'));
     const plan=r.add_plan||r.last_add;
     if(plan){
@@ -422,8 +525,11 @@ function showGroups(d){
         Active:'等待匹配执行单',Triggered:'触发中',Created:'创建中',New:'已触发，限价待成交',
         PartiallyFilled:'部分成交',PendingCancel:'撤单待确认',Deactivated:'触发前已撤销',
         Filled:'已成交',Cancelled:'已撤销',Rejected:'已拒绝'};
+      const direct=r.fields?.dual_entry===true;
+      if(direct)states.New='限价待成交';
       const state=r.add_plan&&plan.cancel_at?'撤单待确认':states[plan.status]||plan.status;
-      add('p','计划补仓 · '+state+' · 最新价触发 '+plan.body.trigger_price+' · 限价 '+plan.body.price+
+      const label=direct?'第二档普通限价 · '+state:'计划补仓 · '+state+' · 最新价触发 '+plan.body.trigger_price;
+      add('p',label+' · 限价 '+plan.body.price+
         ' · 成交 '+plan.max_exec_qty+' / '+plan.body.qty+' 币');
       add('small','补仓委托 '+(plan.order_id||plan.body.order_link_id)+(plan.parent_id?' · 原计划 '+plan.parent_id:''));
       if(r.add_plan&&(r.review||!r.can_add||plan.status==='Unknown'))add('strong','交易所补仓单可能仍有效，请核对原分仓及未成交余量。');
@@ -471,7 +577,8 @@ function showGroups(d){
 function preview(ai){
   const swing=$('preview-group').value==='1';
   if(swing&&ai&&!confirm('仅本次向 CloudUV 发送输入文字进行 B 群 AI 解析演练？'))return;
-  act(ai?'ai-preview':'preview',{text:$('text').value,...rules(),consent:ai&&swing},swing?'/swing-'+(ai?'ai-preview':'preview'):null);
+  const multiplier=swing?bMultiplier:aMultiplier;
+  act(ai?'ai-preview':'preview',{text:$('text').value,...rules(),...multiplier.fields(),consent:ai&&swing},swing?'/swing-'+(ai?'ai-preview':'preview'):null);
 }
 $('group-view').onchange=refresh;
 $('stop-a').onclick=()=>act('stop-a',{peer:current.source.peer},'/stop');
@@ -479,10 +586,10 @@ $('stop-b').onclick=()=>act('stop-b',{peer:current.source.groups[1].peer},'/stop
 $('swing-config').onclick=()=>act('swing-config',{
   sender:$('sender').value,leverage:$('b-lev').value.trim(),max_total:countLimit('b-all'),max_group:countLimit('b-count'),
   max_symbol:countLimit('b-symbol'),loss_cap:$('b-loss').value.trim(),total_loss:$('b-total').value.trim(),
-  reserve_pct:$('b-buffer').value,manual_add:$('b-add').checked,near_limit:$('b-near').checked,near_market:$('b-near-market').checked,symbol_actions:$('b-by-coin').checked
+  reserve_pct:$('b-buffer').value,manual_add:$('b-add').checked,near_limit:$('b-near').checked,near_market:$('b-near-market').checked,plain_market:$('b-plain-market').checked,ai_aliases:$('b-ai-aliases').checked,disclaimer_plan:$('b-disclaimer-plan').checked,symbol_actions:$('b-by-coin').checked
 });
 $('swing-arm').onclick=()=>{
-  act('swing-arm',{peer:current.source.groups[1].peer,account:current.source.account,trust_group:$('b-trust').checked,
+  act('swing-arm',{peer:current.source.groups[1].peer,account:current.source.account,trust_group:$('b-trust').checked,...bMultiplier.fields(),
     ...(typeof current.swing.estimate_at_max==='boolean'?{estimate_at_max:$('b-estimate-at-max').checked}:{}),
     consent:$('b-trust').checked,add_mode:'Limit',message_scope:'publisher_text_v3',confirm:$('b-confirm').value,rules:current.swing.config});
   clearSwingConsent();

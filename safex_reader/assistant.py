@@ -10,6 +10,7 @@ from . import ai_tools as tools
 from .easicoin import Blocked, number, require
 from .source import PEER, SWING, private_write
 from . import swing, swing_ai
+from .multipliers import received_multiplier
 
 PROBE = "ETH 2000市价多 止盈2040 止损1980 建议 市价仓位0.5% 杠杆 200x @所有人 策略一"
 
@@ -251,11 +252,13 @@ class Assistant:
             return False
         return self.worker.is_alive() or (peer in self.worker.threads and self.worker.threads[peer].is_alive())
 
-    def preview(self,text):
+    def preview(self,text,*,follow_multiplier=1):
         with self.lock:
             require(self.enabled and self.client,"请先配置并启用 CloudUV")
             client, model = self.client, self.model
         result = tools.interpret(client,model,text)
+        if result["name"] in tools.OPEN:
+            result=dict(result,跟单倍率=follow_multiplier,说明="只演练原文提取，执行数量以跟单试算为准")
         return json.dumps({k:v for k,v in result.items() if k!='fields'},ensure_ascii=False,indent=2)
 
     def submit(self,seq,event):
@@ -313,6 +316,7 @@ class Assistant:
                 # Only authorized_followup may reach here with two anonymous messages.
                 hint["group_followup_authorized"]=True
             item=dict(version=self.version,arm=arm,received_arm=e.arm_for(peer),event=event,context=hint,
+                      follow_multiplier=received_multiplier(arm,first),
                       run_id=run and run["id"],binding=binding(run),queued_at=time.monotonic(),
                       reply_source=reference and reference["event"]["event_id"])
             if b:
@@ -400,7 +404,19 @@ class Assistant:
             start=time.monotonic()
             try:
                 if peer==SWING:
-                    item["interpretation"]=swing_ai.interpret(client,model,event["text"],attempt=attempt)
+                    try:
+                        item["interpretation"]=swing_ai.interpret(
+                            client,model,event["text"],attempt=attempt,
+                            disclaimer_plan=item["arm"]["rules"].get("disclaimer_plan",False),
+                            recheck_terms=item.get("recheck_terms"))
+                    except swing_ai.MissingMarkedRisk as exc:
+                        attempt["status"]="缺少亏损比例（risk）"
+                        if retry or time.time()-event["sent_at"]>105:
+                            raise
+                        # Share the existing two-call budget and recheck the live
+                        # authorization, event version, capture epoch and rate limit.
+                        item["recheck_terms"]=exc.terms
+                        continue
                     item["observation"]["data"]=item["interpretation"]
                 else:
                     item["result"]=tools.interpret(client,model,event["text"],item["context"],attempt=attempt)
@@ -523,6 +539,10 @@ class Assistant:
                                 earlier.append(note)
                             elif not note or note["kind"]=="review":
                                 coins=swing_ai.assets(swing_ai.clean(previous["text"]))
+                                # A failed interpretation might be an opening with an
+                                # unfamiliar name. Do not bind a following exit by elimination.
+                                require(coins or not arm["rules"].get("ai_aliases"),
+                                        "前序消息币种未核实，请回复原参数单")
                                 require(data["symbol"] not in coins,"同币前序消息未能核实，请回复原参数单")
                         original=e.book.choose(event,data,item["candidates"],earlier=earlier)
                         require(original["id"]==target["id"]
@@ -549,6 +569,8 @@ class Assistant:
                 return
         action = result['action']
         detail = json.dumps(result['arguments'],ensure_ascii=False) + " " + result.get('risk','')
+        if item["arm"] and result["name"] in tools.OPEN:
+            detail=f"跟单 {item.get('follow_multiplier',1)}× · "+detail
         if (item['arm'] is None and not e.live and e.signal_rules
                 and result['name'] in tools.OPEN):
             try:
@@ -572,6 +594,8 @@ class Assistant:
             return
         if result["name"] in tools.OPEN:
             run=e.runs.get(e.signal_id(event))
+            if run and run.get("reference_limit"):
+                detail="不利偏离超过 0.5%，按参考价 "+run["body"]["price"]+" 转限价 · "+detail
             if run and run.get("submit_error_code") is not None:
                 log(action,"查单中",run["detail"])
                 return
